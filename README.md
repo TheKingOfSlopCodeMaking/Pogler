@@ -9,3 +9,11 @@
 | **RAM** | 8 GB | 16 GB |
 | **GPU** | DirectX 12 (feature level 12_0, Shader Model 6.0), 4 GB | Ray tracing capable (DXR 1.1), 6 GB, e.g. RTX 3060 / RTX 4050 |
 | **Storage** | 200 MB | 200 MB on an SSD |
+
+
+
+Fully made by AI, i made this for fun you can do whatever you want, 𝐢𝐟 𝐭𝐡𝐞𝐫𝐞 𝐚𝐧𝐲 𝐠𝐚𝐦𝐞(𝐬) 𝐥𝐢𝐤𝐞 𝐭𝐡𝐢𝐬 𝐥𝐞𝐭 𝐦𝐞 𝐤𝐧𝐨𝐰 𝐚𝐧𝐝 𝐢 𝐠𝐢𝐯𝐞 𝐜𝐫𝐞𝐝𝐢𝐭 𝐟𝐨𝐫 𝐢𝐭, 𝙞 𝙙𝙤𝙣𝙩 𝙬𝙖𝙣𝙣𝙖 𝙧𝙪𝙞𝙣 𝙖𝙣𝙮 𝙞𝙣𝙙𝙞𝙚 𝙙𝙚𝙫 𝙘𝙖𝙧𝙧𝙞𝙚𝙧 𝙗𝙚𝙘𝙖𝙪𝙨𝙚 𝙤𝙛 𝙩𝙝𝙞𝙨 𝙫𝙞𝙗𝙚-𝙘𝙤𝙙𝙚𝙙 𝙨𝙡𝙤𝙥 𝙜𝙖𝙢𝙚 :) 👍
+
+
+
+
