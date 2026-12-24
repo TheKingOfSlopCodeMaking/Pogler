@@ -1,0 +1,29 @@
+[workspace]
+members = ["nova_ffi", "voxel_model", "voxel_processing", "world_format", "world_generation"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+# A panic must never unwind into C++. `extern "C"` functions already abort on unwind
+# (Rust >= 1.81); aborting everywhere makes that explicit and drops the unwind tables.
+# Cargo ignores this setting for test targets, so `cargo test` still works normally.
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+debug = "line-tables-only"
+
+# Building a model tests hundreds of millions of voxels: too slow unoptimized, even in Debug builds.
+[profile.dev.package.voxel_model]
+opt-level = 3
+[profile.dev.package.rhai]
+opt-level = 3

@@ -1,0 +1,13 @@
+[package]
+name = "voxel_model"
+description = "Detailed voxel models for the NOVA Voxel Engine: modelling script language and model files"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+rhai = "1.27"
+
+[lints]
+workspace = true

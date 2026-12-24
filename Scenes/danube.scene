@@ -1,0 +1,40 @@
+NOVA-SCENE 1
+# The Parliament on the bank of the Danube at dusk. Meters; the river's surface is y = 0.
+time 18.45
+clouds 0.62
+fog 0.0035
+bottom -3.2
+area -200 -400 200 100 70              # room to build in
+river -400 -400 400 0 0 -2.2
+ground -45 -28 45 0 -2.2 sand
+ground -45 0 45 0.5 -1 stone           # under the quay wall: no hollow the river could run into
+ground -45 0.5 45 4.5 0.85 stone       # below the promenade, up to its paving
+ground -45 4.5 45 24 2.5 concrete      # terrace
+object model parliament/quay -40 -1 2.5 0 0 0
+object model parliament/quay -30 -1 2.5 0 0 0
+object model parliament/quay_road -20 -1 2.5 0 0 0
+object model parliament/quay_stairs -10 -1 2.5 0 0 0
+object model parliament/quay 0 -1 2.5 0 0 0
+object model parliament/quay_stairs 10 -1 2.5 0 0 0
+object model parliament/quay 20 -1 2.5 0 0 0
+object model parliament/quay 30 -1 2.5 0 0 0
+object model parliament/quay 40 -1 2.5 0 0 0
+object model parliament/center 0 2.5 11.1 0 0 0
+object model parliament/dome 0 11 11.225 0 0 0
+object model parliament/wing_right 17.2 2.5 10.1 0 0 0
+object model parliament/wing_left -17.2 2.5 10.1 0 0 0
+object model parliament/house 34 2.5 14 0 0 0
+object model parliament/house -34 2.5 14 0 0 0
+object model parliament/jetty 10 -1.65 -3.25 0 0 0
+# Hills beside the terrace, to walk and drive on.
+object relief 65 -3.2 11.5 0 0 0 40 25 5.7 6.5 11 12
+# The motorway: 300 m from the terrace over the river, on piers, to the iron wall. Its surface is at 2.5 m.
+object road 1 1 -20.6 2.5 4.8 -20.6 2.5 -50 -20.6 2.5 -100 -20.6 2.5 -150 -20.6 2.5 -200 -20.6 2.5 -250 -20.6 2.5 -295.2
+ground -27 -299 -14 -294 -2.6 sand
+object model highway/gantry -20.6 3.175 -143 0 0 0
+object model highway/iron_wall -20.6 -2.4 -296.7 0 0 0
+camera -1.5 3.4 -24 3 6
+hero ../Models/hero.rhai 5.5 2 90
+boat ../Models/motorboat.rhai 12.6 -4.2 180
+launcher ../Models/rocket_launcher.rhai 9.35 -4.75 75      # on the landing stage, under its lamp
+car ../Models/lamborghini.rhai -22.6 -2.5 180

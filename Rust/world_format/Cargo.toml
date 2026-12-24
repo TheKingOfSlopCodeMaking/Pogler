@@ -1,0 +1,10 @@
+[package]
+name = "world_format"
+description = "Versioned, checksummed on-disk world format for the NOVA Voxel Engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

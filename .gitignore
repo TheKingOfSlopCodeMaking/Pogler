@@ -1,0 +1,25 @@
+# Build output
+/build/
+/out/
+Rust/target/
+
+# IDE
+.vs/
+.vscode/
+*.user
+CMakeUserPresets.json
+
+# Runtime output
+*.log
+
+# Not part of the repository
+/Mentett modellek/
+/saves/
+/*.png
+/UI/*.mp3
+/UI/*.mp4
+*.unsaved.nvm
+imgui.ini
+player.txt
+*.pdb
+*.zip

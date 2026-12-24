@@ -1,0 +1,20 @@
+[package]
+name = "nova_ffi"
+description = "C ABI boundary between the NOVA C++ engine and its Rust crates"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+# staticlib: linked into the C++ engine. rlib: lets other Rust crates and doc tests use it.
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+voxel_model = { path = "../voxel_model" }
+voxel_processing = { path = "../voxel_processing" }
+world_format = { path = "../world_format" }
+world_generation = { path = "../world_generation" }
+
+[lints]
+workspace = true

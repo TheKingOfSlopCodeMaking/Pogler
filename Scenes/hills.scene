@@ -1,0 +1,14 @@
+NOVA-SCENE 1
+# A large hilly landscape to build in: 200 x 200 m, all of it can be dug, blown up and built upon.
+time 16.2
+clouds 0.45
+fog 0.0022
+bottom -1.6
+#     minX minZ maxX maxZ  base  hills  from hill to hill  seed
+hills -100 -100 100 100    0.6   17     30                 3
+clearing 0 0 11
+area -100 -100 100 100 60              # room to build in, up to 60 m
+camera -9 6 -12 38 12
+hero ../Models/hero.rhai 0 0 35
+launcher ../Models/rocket_launcher.rhai 1.6 2.2 75
+car ../Models/lamborghini.rhai -5.5 3 20
