@@ -88,19 +88,19 @@ TEST_CASE("Players meet, talk and leave", "[multiplayer]") {
     host.net->SetName("Anna");
     host.list += "7 model bench 1 2 3 0 0 0\n";
     host.hour = 21.5f;
-    a.net->SetName("Bence");
+    a.net->SetName("Ben");
     Connect(host, a);
     CHECK(a.in == 2);
     CHECK(a.net->NameOf(1) == "Anna");
-    CHECK(host.net->NameOf(2) == "Bence");
+    CHECK(host.net->NameOf(2) == "Ben");
     CHECK(a.hour == 21.5f);
     Connect(host, b);
     CHECK(b.net->Name() == "Player 3");
     REQUIRE(Until({&host, &a, &b}, [&] { return a.net->Players().size() == 2; }));
 
-    b.net->SendTalk("szia");
-    CHECK(Until({&host, &a, &b}, [&] { return host.Heard("Player 3: szia") && a.Heard("Player 3: szia"); }));
-    CHECK_FALSE(b.Heard("szia")); // not back to the one who said it
+    b.net->SendTalk("hello");
+    CHECK(Until({&host, &a, &b}, [&] { return host.Heard("Player 3: hello") && a.Heard("Player 3: hello"); }));
+    CHECK_FALSE(b.Heard("hello")); // not back to the one who said it
 
     b.net->Leave();
     CHECK(b.left == 1);

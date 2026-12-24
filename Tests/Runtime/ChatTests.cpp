@@ -44,10 +44,10 @@ TEST_CASE("Chat tells talk from commands and helps with mistyped ones", "[chat]"
     std::string said;
     chat.SetTalk([&](const std::string& t) { said = t; });
     chat.AddCommand("editor", "", "opens the editor", [](const ChatArguments&) { return Chat::Answer{}; });
-    chat.Enter("Szia, őrült űrhajó!");
-    CHECK(said == "Szia, őrült űrhajó!");
-    chat.Enter("-5 fok van");
-    CHECK(said == "-5 fok van");
+    chat.Enter("Héllo, wörld – ça va?");
+    CHECK(said == "Héllo, wörld – ça va?");
+    chat.Enter("-5 degrees today");
+    CHECK(said == "-5 degrees today");
     chat.Enter("-edtor");
     REQUIRE(chat.Lines().size() == 1);
     CHECK(chat.Lines()[0].text.find("-editor") != std::string::npos);

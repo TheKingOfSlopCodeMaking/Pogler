@@ -53,12 +53,12 @@ TEST_CASE("What a packet writer puts, a reader gets", "[net]") {
     w.Put(u8{7});
     w.Put(-123456);
     w.Put(2.5f);
-    w.PutText("szia");
+    w.PutText("hello");
     PacketReader r(w.Bytes());
     CHECK(r.Get<u8>() == 7);
     CHECK(r.Get<i32>() == -123456);
     CHECK(r.Get<f32>() == 2.5f);
-    CHECK(r.GetText(10) == "szia");
+    CHECK(r.GetText(10) == "hello");
     CHECK(r.Complete());
 }
 

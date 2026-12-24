@@ -215,7 +215,7 @@ mod tests {
         };
         Model {
             size: [5, 300, 7],
-            palette: vec![entry("kő", 0.0), entry("lamp", 4.0)],
+            palette: vec![entry("café", 0.0), entry("lamp", 4.0)],
             voxels,
             views: vec![View { name: "main".into(), position: [1.0, 2.0, 3.0], target: [4.0, 5.0, 6.0] }],
             environment: Environment::default(),

@@ -13,7 +13,6 @@ CMakeUserPresets.json
 *.log
 
 # Not part of the repository
-/Mentett modellek/
 /saves/
 /*.png
 /UI/*.mp3
