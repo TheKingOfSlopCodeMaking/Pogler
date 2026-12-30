@@ -3,6 +3,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "Core/Error.h"
 #include "Core/Types.h"
@@ -35,6 +36,14 @@ public:
     [[nodiscard]] Extent2D PixelSize() const;
 
     void SetTitle(std::string_view title);
+
+    // A window of that size (pixels) in the middle of its screen, or the whole screen. At the screen's own size
+    // full screen is a window without a border, so switching to other programs is instant; at any other size
+    // the screen changes its mode. The new size arrives as an event as well.
+    void SetMode(bool fullscreen, Extent2D size);
+    [[nodiscard]] bool Fullscreen() const;
+    // The sizes the screen it is on can show, largest first; never empty.
+    [[nodiscard]] std::vector<Extent2D> ScreenResolutions() const;
 
     // Relative mouse mode hides the cursor and reports unbounded motion (for mouse look).
     void SetRelativeMouseMode(bool enabled);

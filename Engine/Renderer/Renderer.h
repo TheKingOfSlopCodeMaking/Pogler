@@ -18,6 +18,7 @@
 #include "Voxel/Coordinates.h"
 #include "Voxel/LightCells.h"
 #include "Voxel/Materials.h"
+#include "Renderer/DisplayOptions.h"
 #include "Renderer/ObjectTransform.h"
 #include "Renderer/RubbleInstance.h"
 #include "Renderer/ScreenImage.h"
@@ -42,6 +43,7 @@ struct RendererDesc {
     bool useWarpAdapter = false;
     std::filesystem::path shaderDirectory; // where the compiled .cso files live
     bool enableRayTracing = true;          // use DXR when the device supports it
+    std::filesystem::path libraryDirectory; // where the DLSS libraries live
 };
 
 // Everything the renderer needs to draw one frame. Built by the runtime each frame; the
@@ -51,6 +53,13 @@ struct FrameView {
     // row-vector convention, not transposed.
     DirectX::XMFLOAT4X4 viewProjectionCameraRelative{};
     DirectX::XMFLOAT3 cameraPosition{}; // world space, meters
+    // The camera once more, for frame generation: its projection (not transposed), directions and lens.
+    DirectX::XMFLOAT4X4 projection{};
+    DirectX::XMFLOAT3 cameraRight{1.0f, 0.0f, 0.0f};
+    DirectX::XMFLOAT3 cameraForward{0.0f, 0.0f, 1.0f};
+    f32 cameraFovY = 1.2f; // radians
+    f32 cameraNear = 0.01f;
+    bool inMenu = false; // the game's menu covers the picture: no frames are generated
     f32 timeSeconds = 0.0f;
     DirectX::XMFLOAT3 skyColor{0.45f, 0.62f, 0.85f};      // linear RGB; horizon and fog color
     DirectX::XMFLOAT3 sunDirection{0.35f, -0.85f, 0.40f}; // direction light travels (normalized by renderer)
@@ -119,6 +128,8 @@ struct RenderStats {
     f32 cpuDrawMs = 0.0f;   // and the passes
     f32 gpuFrameMs = 0.0f;
     std::array<f32, 10> gpuPassMs{}; // GpuTimer::Pass order; names from Renderer::GpuPassName
+    u32 generatedFrames = 0; // shown before this one (DLSS frame generation)
+    Extent2D renderSize;     // the scene was drawn at
 };
 
 // Direct3D 12 renderer front end.
@@ -189,6 +200,13 @@ public:
     void RequestScreenshot(std::filesystem::path path);
     [[nodiscard]] bool ScreenshotPending() const;
 
+    // DLSS, frame generation, render scale and HDR. Takes effect with the next frame; what needs other render
+    // targets waits for the GPU once. What this computer cannot do is left out (see Support).
+    void SetDisplayOptions(const DisplayOptions& options);
+    [[nodiscard]] const DisplaySupport& Support() const;
+    // Looks at the screen again: HDR may have been switched on or off in Windows, or the window moved.
+    void RefreshDisplaySupport();
+
     void SetVSync(bool enabled);
     [[nodiscard]] bool VSync() const;
     [[nodiscard]] const GpuInfo& GetGpuInfo() const;
@@ -201,6 +219,8 @@ public:
     bool AllocateShaderDescriptor(u64& cpuHandle, u64& gpuHandle);
     void FreeShaderDescriptor(u64 cpuHandle);
     void SetUiCallback(std::function<void(ID3D12GraphicsCommandList*)> callback);
+    // Until everything drawn so far is finished. The backend has to wait before it frees what it draws with.
+    void WaitForGpu();
     [[nodiscard]] const RenderStats& LastFrameStats() const;
     // Name of a RenderStats::gpuPassMs entry.
     [[nodiscard]] static const char* GpuPassName(u32 pass);

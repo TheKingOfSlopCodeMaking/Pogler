@@ -1,11 +1,35 @@
 #include "Renderer/DX12/SwapChain.h"
 
+#include <utility>
+
 #include "Core/Log.h"
 #include "Renderer/DX12/CommandQueue.h"
 #include "Renderer/DX12/DescriptorHeap.h"
 #include "Renderer/DX12/Device.h"
 
 namespace nova::dx12 {
+
+HdrScreen QueryHdrScreen(HWND window) {
+    // A factory of its own: an older one does not notice that HDR was switched on or off.
+    ComPtr<IDXGIFactory1> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+        return {};
+    }
+    const HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+    // Every adapter: in a laptop the screen often hangs on the other one.
+    ComPtr<IDXGIAdapter1> adapter;
+    for (UINT a = 0; SUCCEEDED(factory->EnumAdapters1(a, adapter.ReleaseAndGetAddressOf())); ++a) {
+        ComPtr<IDXGIOutput> output;
+        for (UINT o = 0; SUCCEEDED(adapter->EnumOutputs(o, output.ReleaseAndGetAddressOf())); ++o) {
+            ComPtr<IDXGIOutput6> output6;
+            DXGI_OUTPUT_DESC1 desc{};
+            if (SUCCEEDED(output.As(&output6)) && SUCCEEDED(output6->GetDesc1(&desc)) && desc.Monitor == monitor) {
+                return {desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, desc.MaxLuminance};
+            }
+        }
+    }
+    return {};
+}
 
 Result<std::unique_ptr<SwapChain>> SwapChain::Create(const Device& device, const CommandQueue& queue,
                                                      DescriptorHeap& rtvHeap, const SwapChainDesc& desc) {
@@ -17,6 +41,8 @@ Result<std::unique_ptr<SwapChain>> SwapChain::Create(const Device& device, const
     }
 
     auto swapChain = std::unique_ptr<SwapChain>(new SwapChain(device.Get(), rtvHeap));
+    swapChain->m_queue = queue.Get();
+    swapChain->m_presentQueue = queue.Get();
     swapChain->m_bufferCount = desc.bufferCount;
     swapChain->m_width = desc.width > 0 ? desc.width : 1;
     swapChain->m_height = desc.height > 0 ? desc.height : 1;
@@ -94,10 +120,76 @@ Result<void> SwapChain::Resize(u32 width, u32 height) {
     }
 
     ReleaseBuffers();
-    NOVA_HR_TRY(m_swapChain->ResizeBuffers(m_bufferCount, width, height, DXGI_FORMAT_UNKNOWN, m_flags));
+    NOVA_HR_TRY(ResizeBuffers(width, height, DXGI_FORMAT_UNKNOWN));
     m_width = width;
     m_height = height;
     NOVA_LOG_DEBUG("Swap chain resized to {}x{}", width, height);
+    return AcquireBuffers();
+}
+
+Result<void> SwapChain::SetHdr(bool hdr) {
+    if (hdr == m_hdr) {
+        return {};
+    }
+    const auto change = [&](bool on) -> HRESULT {
+        ReleaseBuffers();
+        const HRESULT resized = ResizeBuffers(m_width, m_height, on ? kHdrFormat : kBufferFormat);
+        if (FAILED(resized)) {
+            return resized;
+        }
+        const DXGI_COLOR_SPACE_TYPE space = on ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        UINT support = 0;
+        const HRESULT asked = m_swapChain->CheckColorSpaceSupport(space, &support);
+        if (FAILED(asked)) {
+            return asked;
+        }
+        if ((support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) == 0) {
+            return DXGI_ERROR_UNSUPPORTED;
+        }
+        return m_swapChain->SetColorSpace1(space);
+    };
+    const HRESULT changed = change(hdr);
+    if (FAILED(changed)) {
+        NOVA_HR_TRY(change(m_hdr));
+        if (auto back = AcquireBuffers(); !back) {
+            return back;
+        }
+        return MakeError("switching HDR {} failed: {}", hdr ? "on" : "off", HResultToString(changed));
+    }
+    m_hdr = hdr;
+    NOVA_LOG_INFO("Swap chain: {}", hdr ? "HDR10" : "SDR");
+    return AcquireBuffers();
+}
+
+HRESULT SwapChain::ResizeBuffers(u32 width, u32 height, DXGI_FORMAT format) {
+    if (!m_queueChanged) {
+        return m_swapChain->ResizeBuffers(m_bufferCount, width, height, format, m_flags);
+    }
+    // Every buffer gets the queue it is presented through.
+    std::array<UINT, kMaxBuffers> nodes{};
+    std::array<IUnknown*, kMaxBuffers> queues{};
+    nodes.fill(1); // the first and only GPU
+    queues.fill(m_presentQueue.Get());
+    return m_swapChain->ResizeBuffers1(m_bufferCount, width, height, format, m_flags, nodes.data(), queues.data());
+}
+
+Result<void> SwapChain::SetPresentQueue(ID3D12CommandQueue* queue) {
+    ID3D12CommandQueue* wanted = queue ? queue : m_queue.Get();
+    if (wanted == m_presentQueue.Get()) {
+        return {};
+    }
+    const ComPtr<ID3D12CommandQueue> before = std::exchange(m_presentQueue, ComPtr<ID3D12CommandQueue>(wanted));
+    m_queueChanged = true; // from now on it has to be named every time
+    ReleaseBuffers();
+    const HRESULT changed = ResizeBuffers(m_width, m_height, DXGI_FORMAT_UNKNOWN);
+    if (FAILED(changed)) {
+        m_presentQueue = before;
+        NOVA_HR_TRY(ResizeBuffers(m_width, m_height, DXGI_FORMAT_UNKNOWN));
+        if (auto back = AcquireBuffers(); !back) {
+            return back;
+        }
+        return MakeError("the swap chain does not take another queue: {}", HResultToString(changed));
+    }
     return AcquireBuffers();
 }
 
@@ -124,9 +216,9 @@ Result<void> SwapChain::AcquireBuffers() {
     for (u32 i = 0; i < m_bufferCount; ++i) {
         NOVA_HR_TRY(m_swapChain->GetBuffer(i, IID_PPV_ARGS(&m_buffers[i])));
         SetDebugName(m_buffers[i].Get(), L"NOVA Back Buffer");
-        rtvDesc.Format = kRenderTargetFormat;
+        rtvDesc.Format = m_hdr ? kHdrFormat : kRenderTargetFormat;
         m_device->CreateRenderTargetView(m_buffers[i].Get(), &rtvDesc, m_rtvHeap.Cpu(m_rtvSlots[i]));
-        rtvDesc.Format = kUiFormat;
+        rtvDesc.Format = m_hdr ? kHdrFormat : kUiFormat;
         m_device->CreateRenderTargetView(m_buffers[i].Get(), &rtvDesc, m_rtvHeap.Cpu(m_uiRtvSlots[i]));
     }
     return {};

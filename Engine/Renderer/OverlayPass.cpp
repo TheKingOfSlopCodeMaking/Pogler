@@ -19,7 +19,7 @@ static_assert(sizeof(OverlayConstants) == 8 * sizeof(u32), "must match OVERLAY_R
 
 Result<std::unique_ptr<OverlayPass>> OverlayPass::Create(ID3D12Device* device,
                                                           const std::filesystem::path& shaderDirectory,
-                                                          DXGI_FORMAT renderTargetFormat, DXGI_FORMAT depthFormat) {
+                                                          DXGI_FORMAT renderTargetFormat) {
     auto vs = dx12::ShaderBytecode::LoadFromFile(shaderDirectory / "Overlay.vs.cso");
     if (!vs) {
         return std::unexpected(vs.error());
@@ -51,7 +51,6 @@ Result<std::unique_ptr<OverlayPass>> OverlayPass::Create(ID3D12Device* device,
     pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     pso.NumRenderTargets = 1;
     pso.RTVFormats[0] = renderTargetFormat;
-    pso.DSVFormat = depthFormat; // depth stays bound but unused
     pso.SampleDesc = {1, 0};
     NOVA_HR_TRY(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&pass->m_pipeline)));
     dx12::SetDebugName(pass->m_pipeline.Get(), L"Overlay PSO");

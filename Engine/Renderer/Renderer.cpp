@@ -1,10 +1,12 @@
 #include "Renderer/Renderer.h"
 
+#include <algorithm>
 #include <array>
 #include <fstream>
 #include <optional>
 #include <cmath>
 #include <format>
+#include <utility>
 
 #include "Core/FrameProfiler.h"
 #include "Core/Log.h"
@@ -14,6 +16,8 @@
 #include "Renderer/DX12/DescriptorHeap.h"
 #include "Renderer/DX12/Device.h"
 #include "Renderer/ChunkRenderer.h"
+#include "Renderer/Dlss.h"
+#include "Renderer/FramePresenter.h"
 #include "Renderer/GpuTimer.h"
 
 #include "Renderer/ImagePass.h"
@@ -53,6 +57,20 @@ constexpr DXGI_FORMAT kDepthSrvFormat = DXGI_FORMAT_R32_FLOAT;
 constexpr DXGI_FORMAT kAoFormat = DXGI_FORMAT_R8_UNORM;
 constexpr DXGI_FORMAT kBloomFormat = DXGI_FORMAT_R11G11B10_FLOAT;
 constexpr u32 kBloomLevels = 5; // 1/2 .. 1/32 resolution
+constexpr DXGI_FORMAT kVelocityFormat = DXGI_FORMAT_R16G16_FLOAT;
+// DLSS reads with compute shaders.
+constexpr D3D12_RESOURCE_STATES kReadAnywhere = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+constexpr D3D12_RESOURCE_STATES kDepthRead = D3D12_RESOURCE_STATE_DEPTH_READ | kReadAnywhere;
+
+// The Halton sequence: numbers in (0, 1) that fill the gaps between the earlier ones.
+f32 Halton(u32 index, u32 base) {
+    f32 result = 0.0f, fraction = 1.0f;
+    for (; index > 0; index /= base) {
+        fraction /= static_cast<f32>(base);
+        result += fraction * static_cast<f32>(index % base);
+    }
+    return result;
+}
 
 void SetViewport(ID3D12GraphicsCommandList* cmd, u32 width, u32 height) {
     const D3D12_VIEWPORT viewport{0.0f, 0.0f, static_cast<f32>(width), static_cast<f32>(height), 0.0f, 1.0f};
@@ -91,6 +109,8 @@ struct Renderer::Impl {
     std::unique_ptr<dx12::DescriptorHeap> rtvHeap;
     std::unique_ptr<dx12::DescriptorHeap> dsvHeap;
     std::unique_ptr<dx12::SwapChain> swapChain;
+    std::unique_ptr<FramePresenter> presenter; // only while frames are generated: then it presents, not we
+    std::unique_ptr<Dlss> dlss;
     dx12::ComPtr<ID3D12Resource> depthBuffer;
     u32 depthDsvSlot = 0;
     std::array<FrameContext, kFramesInFlight> frames{};
@@ -98,6 +118,7 @@ struct Renderer::Impl {
     std::unique_ptr<dx12::UploadRing> uploadRing;
     std::unique_ptr<ChunkRenderer> chunkRenderer;
     std::unique_ptr<OverlayPass> overlayPass;
+    std::unique_ptr<OverlayPass> uiOverlayPass; // the same into the user interface's target
     std::unique_ptr<ImagePass> imagePass;
     std::unique_ptr<WaterRenderer> waterRenderer;
     std::unique_ptr<RiverRenderer> riverRenderer;
@@ -138,6 +159,36 @@ struct Renderer::Impl {
     ScreenTarget ssaoRaw;
     ScreenTarget ssaoBlur;
     std::array<ScreenTarget, kBloomLevels> bloom;
+    ScreenTarget velocity;            // only for DLSS
+    ScreenTarget upscaled;            // what DLSS makes of the scene
+    // The picture in layers, for HDR (the user interface has its own brightness) and for frame generation (it
+    // must not be smeared along with the scene). Otherwise everything goes straight into the back buffer.
+    ScreenTarget ui;                  // sRGB-encoded, premultiplied with alpha
+    ScreenTarget pictureNoUi;         // only for frame generation, like the following
+    struct PresentSlot {
+        ScreenTarget drawn;
+        std::array<ScreenTarget, FramePresenter::kMaxGenerated> generated;
+    };
+    std::array<PresentSlot, FramePresenter::kSlots> presentSlots;
+    u32 presentSlot = 0;
+    bool generatedLast = false; // the generator knows the last frame
+
+    HWND window = nullptr;
+    DisplayOptions wanted;  // by the player
+    DisplayOptions options; // in effect
+    DisplaySupport support;
+    bool reconfigure = false;   // before the next frame
+    bool makeUpscaler = false, makeGenerator = false; // at the start of the next command list
+    bool hdrFailed = false; // the screen says it can, but it could not be switched on
+    Extent2D renderSize;   // the scene is drawn at
+    Extent2D resolvedSize; // after TAA (the same) or DLSS (that of the window)
+    f32 jitterX = 0.0f, jitterY = 0.0f; // of this frame, pixels to the right and down
+    XMFLOAT4X4 clipToPrevClip{};        // without jitter
+    bool cut = false;                   // nothing in common with the last frame
+    // While frames are generated the back buffers belong to the presenter's thread; nobody else asks for them.
+    [[nodiscard]] u32 BackBufferIndex() const { return presenter ? 0 : swapChain->CurrentBackBufferIndex(); }
+    [[nodiscard]] bool Layered() const { return options.hdr || options.generatedFrames > 0; }
+
     u32 depthReadOnlyDsvSlot = 0;
     u32 depthSrvSlot = 0;
     u32 taaIndex = 0;
@@ -145,8 +196,14 @@ struct Renderer::Impl {
     XMFLOAT4X4 prevViewProjection{};
     XMFLOAT3 prevCameraPosition{};
 
-    Result<void> CreateTarget(ScreenTarget& target, DXGI_FORMAT format, u32 width, u32 height, const wchar_t* name);
-    Result<void> CreateScreenTargets(u32 width, u32 height);
+    enum class TargetUse : u8 { Draw, Compute }; // written as a render target or as an unordered access view
+    Result<void> CreateTarget(ScreenTarget& target, DXGI_FORMAT format, u32 width, u32 height, const wchar_t* name,
+                              TargetUse use = TargetUse::Draw);
+    // Everything whose size or format depends on the window and the display options. The GPU must be idle.
+    Result<void> CreateSizedResources();
+    void ApplyDisplayOptions();
+    void GiveUpGenerating(const Error& why); // no frames in between any more
+    void StopUsingWindow(); // before the swap chain changes: nothing is on its way to it any more
     void Transition(ID3D12GraphicsCommandList* cmd, ScreenTarget& target, D3D12_RESOURCE_STATES state) const {
         if (target.state != state) {
             const auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(target.resource.Get(), target.state, state);
@@ -163,6 +220,8 @@ struct Renderer::Impl {
 
     void WriteScreenshot(ID3D12Resource* readback, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint, u32 width,
                          u32 height, const std::filesystem::path& path) const;
+    // Draws the frame's layers over each other, and the frames in between (returns how many).
+    u32 FinishLayers(ID3D12GraphicsCommandList* cmd, const FrameView& view);
 
     Result<void> CreateDepthBuffer(u32 width, u32 height);
     Result<void> CreateShadowMap();
@@ -231,7 +290,7 @@ Result<void> Renderer::Impl::CreateShadowMap() {
 }
 
 Result<void> Renderer::Impl::CreateTarget(ScreenTarget& target, DXGI_FORMAT format, u32 width, u32 height,
-                                          const wchar_t* name) {
+                                          const wchar_t* name, TargetUse use) {
     if (target.rtv == UINT32_MAX) {
         const auto rtvSlot = rtvHeap->Allocate();
         const auto srvSlot = srvHeap->Allocate();
@@ -247,46 +306,139 @@ Result<void> Renderer::Impl::CreateTarget(ScreenTarget& target, DXGI_FORMAT form
     target.state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     const CD3DX12_HEAP_PROPERTIES heapProps(D3D12_HEAP_TYPE_DEFAULT);
     const CD3DX12_RESOURCE_DESC desc = CD3DX12_RESOURCE_DESC::Tex2D(format, target.width, target.height, 1, 1, 1, 0,
-                                                                    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+                                                                    use == TargetUse::Draw ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                                                                                           : D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     NOVA_HR_TRY(device->Get()->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc, target.state, nullptr,
                                                        IID_PPV_ARGS(&target.resource)));
     dx12::SetDebugName(target.resource.Get(), name);
-    device->Get()->CreateRenderTargetView(target.resource.Get(), nullptr, rtvHeap->Cpu(target.rtv));
+    if (use == TargetUse::Draw) {
+        device->Get()->CreateRenderTargetView(target.resource.Get(), nullptr, rtvHeap->Cpu(target.rtv));
+    }
     device->Get()->CreateShaderResourceView(target.resource.Get(), nullptr, srvHeap->Cpu(target.srv));
     return {};
 }
 
-Result<void> Renderer::Impl::CreateScreenTargets(u32 width, u32 height) {
+Result<void> Renderer::Impl::CreateSizedResources() {
+    const Extent2D output{swapChain->Width(), swapChain->Height()};
+    const bool upscaling = options.dlss != DlssMode::Off;
+    const auto scaled = [&](u32 size) { return std::max(static_cast<u32>(std::lround(static_cast<f32>(size) * options.renderScale)), 1u); };
+    renderSize = upscaling ? dlss->RenderSize(options.dlss, output) : Extent2D{scaled(output.width), scaled(output.height)};
+    resolvedSize = upscaling ? output : renderSize;
+    if (auto depth = CreateDepthBuffer(renderSize.width, renderSize.height); !depth) {
+        return depth;
+    }
+
+    const bool generating = options.generatedFrames > 0;
+    const DXGI_FORMAT pictureFormat = swapChain->BufferFormat();
     struct Spec {
         ScreenTarget* target;
         DXGI_FORMAT format;
+        Extent2D size;
         u32 divisor;
         const wchar_t* name;
+        bool needed = true;
+        TargetUse use = TargetUse::Draw;
     };
-    const Spec specs[] = {
-        {&hdr, kHdrFormat, 1, L"NOVA HDR Scene Color"},
-        {&taa[0], kHdrFormat, 1, L"NOVA TAA History 0"},
-        {&taa[1], kHdrFormat, 1, L"NOVA TAA History 1"},
-        {&ssaoRaw, kAoFormat, 2, L"NOVA SSAO Raw 1/2"},
-        {&ssaoBlur, kAoFormat, 1, L"NOVA SSAO"},
-        {&bloom[0], kBloomFormat, 2, L"NOVA Bloom 1/2"},
-        {&bloom[1], kBloomFormat, 4, L"NOVA Bloom 1/4"},
-        {&bloom[2], kBloomFormat, 8, L"NOVA Bloom 1/8"},
-        {&bloom[3], kBloomFormat, 16, L"NOVA Bloom 1/16"},
-        {&bloom[4], kBloomFormat, 32, L"NOVA Bloom 1/32"},
+    std::vector<Spec> specs{
+        {&hdr, kHdrFormat, renderSize, 1, L"NOVA HDR Scene Color"},
+        {&taa[0], kHdrFormat, renderSize, 1, L"NOVA TAA History 0", !upscaling},
+        {&taa[1], kHdrFormat, renderSize, 1, L"NOVA TAA History 1", !upscaling},
+        {&ssaoRaw, kAoFormat, renderSize, 2, L"NOVA SSAO Raw 1/2"},
+        {&ssaoBlur, kAoFormat, renderSize, 1, L"NOVA SSAO"},
+        {&bloom[0], kBloomFormat, resolvedSize, 2, L"NOVA Bloom 1/2"},
+        {&bloom[1], kBloomFormat, resolvedSize, 4, L"NOVA Bloom 1/4"},
+        {&bloom[2], kBloomFormat, resolvedSize, 8, L"NOVA Bloom 1/8"},
+        {&bloom[3], kBloomFormat, resolvedSize, 16, L"NOVA Bloom 1/16"},
+        {&bloom[4], kBloomFormat, resolvedSize, 32, L"NOVA Bloom 1/32"},
+        {&velocity, kVelocityFormat, renderSize, 1, L"NOVA Velocity", upscaling || generating},
+        {&upscaled, kHdrFormat, output, 1, L"NOVA DLSS Output", upscaling, TargetUse::Compute},
+        {&ui, dx12::SwapChain::kUiFormat, output, 1, L"NOVA User Interface", Layered()},
+        {&pictureNoUi, pictureFormat, output, 1, L"NOVA Picture without UI", generating},
     };
     static_assert(kBloomLevels == 5);
+    for (PresentSlot& slot : presentSlots) {
+        specs.push_back({&slot.drawn, pictureFormat, output, 1, L"NOVA Drawn Frame", generating});
+        for (u32 i = 0; i < slot.generated.size(); ++i) {
+            specs.push_back({&slot.generated[i], pictureFormat, output, 1, L"NOVA Generated Frame", i < options.generatedFrames, TargetUse::Compute});
+        }
+    }
     for (const Spec& spec : specs) {
+        if (!spec.needed) {
+            spec.target->resource.Reset();
+            continue;
+        }
         // Rounded up, so that every full-resolution pixel is covered at odd sizes too.
-        const u32 w = (width + spec.divisor - 1) / spec.divisor;
-        const u32 h = (height + spec.divisor - 1) / spec.divisor;
-        if (auto created = CreateTarget(*spec.target, spec.format, w, h, spec.name); !created) {
+        const u32 w = (spec.size.width + spec.divisor - 1) / spec.divisor;
+        const u32 h = (spec.size.height + spec.divisor - 1) / spec.divisor;
+        if (auto created = CreateTarget(*spec.target, spec.format, w, h, spec.name, spec.use); !created) {
             return created;
         }
     }
     historyValid = false;
+    generatedLast = false;
+    makeUpscaler = upscaling;
+    makeGenerator = generating;
     return {};
 }
+
+void Renderer::Impl::StopUsingWindow() {
+    if (presenter) {
+        presenter->Drain();
+    }
+    graphicsQueue->Flush();
+}
+
+void Renderer::Impl::GiveUpGenerating(const Error& why) {
+    NOVA_LOG_WARN("{}; switched off", why.message);
+    support.maxGeneratedFrames = 0;
+    support.frameGenerationNote = "It stopped working, see nova.log. The next start tries again.";
+    reconfigure = true;
+}
+
+void Renderer::Impl::ApplyDisplayOptions() {
+    reconfigure = false;
+    DisplayOptions next = wanted;
+    next.dlss = support.dlss ? next.dlss : DlssMode::Off;
+    next.generatedFrames = std::min(next.generatedFrames, support.maxGeneratedFrames);
+    next.hdr = next.hdr && support.hdr;
+    next.renderScale = next.dlss != DlssMode::Off ? 1.0f : std::clamp(next.renderScale, 0.25f, 1.0f);
+    DisplayOptions sameLook = next;
+    sameLook.paperWhiteNits = options.paperWhiteNits;
+    const bool sameTargets = sameLook == options;
+    options = next;
+    if (sameTargets) {
+        return;
+    }
+
+    StopUsingWindow();
+    if (auto switched = swapChain->SetHdr(options.hdr); !switched) {
+        NOVA_LOG_WARN("No HDR: {}", switched.error().message);
+        hdrFailed = true;
+        support.hdr = options.hdr = false;
+        support.hdrNote = "HDR could not be switched on, see nova.log.";
+    }
+    if (options.dlss == DlssMode::Off) {
+        dlss->ReleaseUpscaler();
+    }
+    if (options.generatedFrames == 0) {
+        dlss->ReleaseGenerator();
+        presenter.reset();
+    } else if (!presenter) {
+        auto created = FramePresenter::Create(device->Get(), *graphicsQueue, *swapChain);
+        if (created) {
+            presenter = std::move(*created);
+        } else {
+            GiveUpGenerating(created.error());
+            options.generatedFrames = 0;
+        }
+    }
+    if (auto made = CreateSizedResources(); !made) {
+        Fatal(std::format("Creating the render targets failed: {}", made.error().message));
+    }
+    NOVA_LOG_INFO("Picture: {}x{} drawn at {}x{}, DLSS {}, {} generated frame(s), {}", swapChain->Width(), swapChain->Height(), renderSize.width,
+                  renderSize.height, ToString(options.dlss), options.generatedFrames, options.hdr ? "HDR" : "SDR");
+}
+
 void Renderer::Impl::HandleDeviceLost(HRESULT hr, const char* operation) const {
     device->LogDeviceRemovedReason();
     Fatal(std::format("{} failed: {}. Device recovery is not implemented yet.", operation,
@@ -305,7 +457,24 @@ void Renderer::Impl::WriteScreenshot(ID3D12Resource* readback, const D3D12_PLACE
     const auto* pixels = static_cast<const u8*>(mapped);
 
     // BMP rows are bottom-up, BGR, padded to 4 bytes. The back buffer is RGBA8 holding
-    // sRGB-encoded values, which is exactly what image viewers expect.
+    // sRGB-encoded values, which is exactly what image viewers expect. HDR10 is turned back into that: white
+    // paper becomes white, and what is brighter is cut off.
+    const bool hdr10 = footprint.Footprint.Format == DXGI_FORMAT_R10G10B10A2_UNORM;
+    std::vector<f32> nits; // of the 1024 PQ codes
+    for (u32 code = 0; hdr10 && code < 1024; ++code) {
+        const f64 e = std::pow(code / 1023.0, 1.0 / 78.84375);
+        nits.push_back(static_cast<f32>(10'000.0 * std::pow(std::max(e - 0.8359375, 0.0) / (18.8515625 - 18.6875 * e), 1.0 / 0.1593017578)));
+    }
+    const auto toSrgb = [&](const u8* texel, u8* bgr) {
+        const u32 packed = static_cast<u32>(texel[0]) | (static_cast<u32>(texel[1]) << 8) | (static_cast<u32>(texel[2]) << 16) | (static_cast<u32>(texel[3]) << 24);
+        const f32 r = nits[packed & 1023], g = nits[(packed >> 10) & 1023], b = nits[(packed >> 20) & 1023];
+        const f32 linear[3] = {-0.018151f * r - 0.100579f * g + 1.118730f * b, -0.124550f * r + 1.132900f * g - 0.008349f * b,
+                               1.660491f * r - 0.587641f * g - 0.072850f * b}; // blue, green, red of Rec. 709
+        for (int i = 0; i < 3; ++i) {
+            const f32 v = std::clamp(linear[i] / options.paperWhiteNits, 0.0f, 1.0f);
+            bgr[i] = static_cast<u8>(std::lround(255.0f * (v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f)));
+        }
+    };
     const u32 rowBytes = (width * 3 + 3) & ~3u;
     const u32 imageBytes = rowBytes * height;
     u8 header[54] = {'B', 'M'};
@@ -327,6 +496,10 @@ void Renderer::Impl::WriteScreenshot(ID3D12Resource* readback, const D3D12_PLACE
     for (u32 y = 0; y < height; ++y) {
         const u8* src = pixels + static_cast<size_t>(height - 1 - y) * footprint.Footprint.RowPitch;
         for (u32 x = 0; x < width; ++x) {
+            if (hdr10) {
+                toSrgb(src + static_cast<size_t>(x) * 4, row.data() + static_cast<size_t>(x) * 3);
+                continue;
+            }
             row[x * 3 + 0] = src[x * 4 + 2];
             row[x * 3 + 1] = src[x * 4 + 1];
             row[x * 3 + 2] = src[x * 4 + 0];
@@ -346,6 +519,7 @@ Renderer::Renderer(std::unique_ptr<Impl> impl) : m_impl(std::move(impl)) {}
 
 Renderer::~Renderer() {
     if (m_impl && m_impl->graphicsQueue) {
+        m_impl->presenter.reset(); // shows what is on its way
         m_impl->graphicsQueue->Flush();
     }
 }
@@ -357,6 +531,7 @@ Result<std::unique_ptr<Renderer>> Renderer::Create(const RendererDesc& desc) {
 
     auto impl = std::make_unique<Impl>();
     impl->vsync = desc.vsync;
+    impl->window = static_cast<HWND>(desc.nativeWindowHandle);
 
     auto device = dx12::Device::Create({.enableDebugLayer = desc.enableDebugLayer,
                                         .enableGpuValidation = desc.enableGpuValidation,
@@ -373,7 +548,7 @@ Result<std::unique_ptr<Renderer>> Renderer::Create(const RendererDesc& desc) {
     }
     impl->graphicsQueue = std::move(*queue);
 
-    auto rtvHeap = dx12::DescriptorHeap::Create(d3d, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 32, false, L"NOVA RTV Heap");
+    auto rtvHeap = dx12::DescriptorHeap::Create(d3d, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 48, false, L"NOVA RTV Heap");
     if (!rtvHeap) {
         return std::unexpected(rtvHeap.error());
     }
@@ -411,9 +586,6 @@ Result<std::unique_ptr<Renderer>> Renderer::Create(const RendererDesc& desc) {
     impl->depthDsvSlot = *dsvSlot;
     impl->depthReadOnlyDsvSlot = *readOnlyDsvSlot;
     impl->depthSrvSlot = *depthSrvSlot;
-    if (auto depth = impl->CreateDepthBuffer(impl->swapChain->Width(), impl->swapChain->Height()); !depth) {
-        return std::unexpected(depth.error());
-    }
     const auto shadowDsv = impl->dsvHeap->Allocate();
     const auto shadowSrv = impl->srvHeap->Allocate();
     if (!shadowDsv || !shadowSrv) {
@@ -424,7 +596,8 @@ Result<std::unique_ptr<Renderer>> Renderer::Create(const RendererDesc& desc) {
     if (auto shadow = impl->CreateShadowMap(); !shadow) {
         return std::unexpected(shadow.error());
     }
-    if (auto targets = impl->CreateScreenTargets(impl->swapChain->Width(), impl->swapChain->Height()); !targets) {
+    impl->dlss = Dlss::Create(d3d, desc.libraryDirectory);
+    if (auto targets = impl->CreateSizedResources(); !targets) {
         return std::unexpected(targets.error());
     }
 
@@ -449,7 +622,8 @@ Result<std::unique_ptr<Renderer>> Renderer::Create(const RendererDesc& desc) {
     const bool rayTracingAvailable = desc.enableRayTracing && rtFeatures.raytracingTier >= D3D12_RAYTRACING_TIER_1_1 &&
                                      rtFeatures.highestShaderModel >= D3D_SHADER_MODEL_6_5;
     auto chunkRenderer =
-        ChunkRenderer::Create(d3d, desc.shaderDirectory, kHdrFormat, kDepthFormat, kShadowDepthFormat, rayTracingAvailable);
+        ChunkRenderer::Create(d3d, desc.shaderDirectory, kHdrFormat, kDepthFormat, kShadowDepthFormat, kVelocityFormat,
+                              rayTracingAvailable);
     if (!chunkRenderer) {
         return std::unexpected(chunkRenderer.error());
     }
@@ -490,11 +664,13 @@ Result<std::unique_ptr<Renderer>> Renderer::Create(const RendererDesc& desc) {
         d3d->CreateShaderResourceView(nullptr, &nullSrv, impl->srvHeap->Cpu(*slot));
     }
 
-    auto overlay = OverlayPass::Create(d3d, desc.shaderDirectory, dx12::SwapChain::kRenderTargetFormat, kDepthFormat);
-    if (!overlay) {
-        return std::unexpected(overlay.error());
+    auto overlay = OverlayPass::Create(d3d, desc.shaderDirectory, dx12::SwapChain::kRenderTargetFormat);
+    auto uiOverlay = OverlayPass::Create(d3d, desc.shaderDirectory, dx12::SwapChain::kUiFormat);
+    if (!overlay || !uiOverlay) {
+        return std::unexpected(!overlay ? overlay.error() : uiOverlay.error());
     }
     impl->overlayPass = std::move(*overlay);
+    impl->uiOverlayPass = std::move(*uiOverlay);
 
     auto images = ImagePass::Create(d3d, desc.shaderDirectory, dx12::SwapChain::kUiFormat);
     if (!images) {
@@ -516,6 +692,9 @@ Result<std::unique_ptr<Renderer>> Renderer::Create(const RendererDesc& desc) {
     auto post = PostProcess::Create(d3d, desc.shaderDirectory,
                                     {.hdr = kHdrFormat,
                                      .backBuffer = dx12::SwapChain::kRenderTargetFormat,
+                                     .backBufferRaw = dx12::SwapChain::kBufferFormat,
+                                     .backBufferHdr = dx12::SwapChain::kHdrFormat,
+                                     .velocity = kVelocityFormat,
                                      .ao = kAoFormat,
                                      .bloom = kBloomFormat,
                                      .depth = kDepthFormat});
@@ -540,7 +719,37 @@ Result<std::unique_ptr<Renderer>> Renderer::Create(const RendererDesc& desc) {
         .software = adapter.isSoftware,
     };
 
-    return std::unique_ptr<Renderer>(new Renderer(std::move(impl)));
+    const Dlss::Support& dlss = impl->dlss->GetSupport();
+    impl->support.dlss = dlss.upscaling;
+    impl->support.dlssNote = dlss.upscalingNote;
+    impl->support.maxGeneratedFrames = std::min(dlss.maxGeneratedFrames, FramePresenter::kMaxGenerated);
+    impl->support.frameGenerationNote = dlss.generationNote;
+
+    auto renderer = std::unique_ptr<Renderer>(new Renderer(std::move(impl)));
+    renderer->RefreshDisplaySupport();
+    return renderer;
+}
+
+void Renderer::SetDisplayOptions(const DisplayOptions& options) {
+    Impl& s = *m_impl;
+    if (options == s.wanted) {
+        return;
+    }
+    s.wanted = options;
+    s.reconfigure = true;
+}
+
+const DisplaySupport& Renderer::Support() const { return m_impl->support; }
+
+void Renderer::RefreshDisplaySupport() {
+    Impl& s = *m_impl;
+    const dx12::HdrScreen screen = dx12::QueryHdrScreen(s.window);
+    s.support.hdr = screen.active && !s.hdrFailed;
+    s.support.peakNits = screen.peakNits >= 200.0f && screen.peakNits <= 10'000.0f ? screen.peakNits : 1'000.0f; // some screens say nothing useful
+    if (!s.hdrFailed) {
+        s.support.hdrNote = "Switch HDR on in the display settings of Windows first (Win+Alt+B).";
+    }
+    s.reconfigure = s.reconfigure || (s.wanted.hdr && s.options.hdr != s.support.hdr);
 }
 
 void Renderer::Resize(u32 width, u32 height) {
@@ -549,35 +758,35 @@ void Renderer::Resize(u32 width, u32 height) {
         return;
     }
     // Back buffers and the depth buffer may still be referenced by queued frames.
-    s.graphicsQueue->Flush();
+    s.StopUsingWindow();
     if (auto resized = s.swapChain->Resize(width, height); !resized) {
         Fatal(std::format("Swap chain resize failed: {}", resized.error().message));
     }
-    if (auto depth = s.CreateDepthBuffer(width, height); !depth) {
-        Fatal(std::format("Depth buffer resize failed: {}", depth.error().message));
-    }
-    if (auto targets = s.CreateScreenTargets(width, height); !targets) {
+    if (auto targets = s.CreateSizedResources(); !targets) {
         Fatal(std::format("Render target resize failed: {}", targets.error().message));
     }
 }
 
-// Everything of a frame that shows the world, up to the crosshair. Leaves the back buffer as a render target.
+// Everything of a frame that shows the world, up to the crosshair. Leaves the back buffer as a render target, or
+// with layers: the scene in the back buffer or in `pictureNoUi`, and `ui` ready for the user interface.
 // Returns the milliseconds spent on the ray tracing scene.
 f64 Renderer::Impl::DrawScene(ID3D12GraphicsCommandList* cmd, const FrameView& view, u64 releaseFence, u64 completed) {
     Impl& s = *this;
     const Stopwatch sceneClock;
 
-    // Camera jitter for TAA: a different sub-pixel offset every frame (Halton 2,3; 8 samples).
-    static constexpr f32 kHalton2[8] = {0.5f, 0.25f, 0.75f, 0.125f, 0.625f, 0.375f, 0.875f, 0.0625f};
-    static constexpr f32 kHalton3[8] = {0.333333f, 0.666667f, 0.111111f, 0.444444f, 0.777778f, 0.222222f, 0.555556f, 0.888889f};
-    const u32 width = s.swapChain->Width();
-    const u32 height = s.swapChain->Height();
-    const u32 jitterIndex = static_cast<u32>(s.frameCounter % 8);
-    const f32 jitterX = (kHalton2[jitterIndex] - 0.5f) * 2.0f / static_cast<f32>(width);
-    const f32 jitterY = (kHalton3[jitterIndex] - 0.5f) * 2.0f / static_cast<f32>(height);
+    // Camera jitter for TAA and DLSS: a different sub-pixel offset every frame, more of them the smaller the scene
+    // is compared to the picture.
+    const u32 width = s.renderSize.width;
+    const u32 height = s.renderSize.height;
+    const f32 enlarged = static_cast<f32>(s.resolvedSize.width) / static_cast<f32>(width);
+    const u32 phases = static_cast<u32>(std::ceil(8.0f * enlarged * enlarged));
+    const u32 phase = static_cast<u32>(s.frameCounter % phases) + 1;
+    s.jitterX = Halton(phase, 2) - 0.5f;
+    s.jitterY = 0.5f - Halton(phase, 3);
     const XMMATRIX viewProjection = XMLoadFloat4x4(&view.viewProjectionCameraRelative);
     XMFLOAT4X4 jitteredViewProjection;
-    XMStoreFloat4x4(&jitteredViewProjection, viewProjection * XMMatrixTranslation(jitterX, jitterY, 0.0f));
+    XMStoreFloat4x4(&jitteredViewProjection, viewProjection * XMMatrixTranslation(s.jitterX * 2.0f / static_cast<f32>(width),
+                                                                                  -s.jitterY * 2.0f / static_cast<f32>(height), 0.0f));
 
     // Ray tracing: build new BLAS, then the TLAS of the world (if it changed) and of what moves.
     D3D12_GPU_VIRTUAL_ADDRESS tlas = 0;
@@ -688,7 +897,7 @@ f64 Renderer::Impl::DrawScene(ID3D12GraphicsCommandList* cmd, const FrameView& v
     }
     s.gpuTimer.Mark(cmd, GpuTimer::Light);
 
-    const u32 backBufferIndex = s.swapChain->CurrentBackBufferIndex();
+    const u32 backBufferIndex = s.BackBufferIndex();
     ID3D12Resource* backBuffer = s.swapChain->BackBuffer(backBufferIndex);
     const D3D12_CPU_DESCRIPTOR_HANDLE rtv = s.swapChain->Rtv(backBufferIndex);
     const D3D12_CPU_DESCRIPTOR_HANDLE dsv = s.dsvHeap->Cpu(s.depthDsvSlot);
@@ -713,6 +922,10 @@ f64 Renderer::Impl::DrawScene(ID3D12GraphicsCommandList* cmd, const FrameView& v
                        .clouds = view.clouds,
                        .timeSeconds = view.timeSeconds};
     const bool postReady = s.postProcess->BeginFrame(*s.uploadRing, post);
+    const XMVECTOR moved = XMLoadFloat3(&post.cameraDelta);
+    s.cut = !s.historyValid || XMVectorGetX(XMVector3Length(moved)) > 10.0f; // meters: jumped somewhere else
+    XMStoreFloat4x4(&s.clipToPrevClip, XMMatrixInverse(nullptr, viewProjection) * XMMatrixTranslationFromVector(moved) *
+                                           XMLoadFloat4x4(s.cut ? &view.viewProjectionCameraRelative : &s.prevViewProjection));
 
     // 1. Depth prepass (camera view): the depth SSAO and TAA read, and zero overdraw later.
     cmd->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
@@ -735,13 +948,18 @@ f64 Renderer::Impl::DrawScene(ID3D12GraphicsCommandList* cmd, const FrameView& v
         s.chunkRenderer->Record(cmd, *s.uploadRing, prepass);
     }
     const auto depthToRead = CD3DX12_RESOURCE_BARRIER::Transition(
-        s.depthBuffer.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE,
-        D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        s.depthBuffer.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, kDepthRead);
     cmd->ResourceBarrier(1, &depthToRead);
     s.gpuTimer.Mark(cmd, GpuTimer::DepthPrepass);
 
     // 2. SSAO at half resolution, then a depth-aware blur that upsamples it to full resolution.
-    if (postReady) {
+    if (view.ssaoStrength <= 0.0f && view.debugView != 1) { // switched off: open everywhere
+        s.Transition(cmd, s.ssaoBlur, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        constexpr float kOpen[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        cmd->ClearRenderTargetView(s.rtvHeap->Cpu(s.ssaoBlur.rtv), kOpen, 0, nullptr);
+        s.Transition(cmd, s.ssaoBlur, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        SetViewport(cmd, width, height);
+    } else if (postReady) {
         s.Transition(cmd, s.ssaoRaw, D3D12_RESOURCE_STATE_RENDER_TARGET);
         const D3D12_CPU_DESCRIPTOR_HANDLE rawRtv = s.rtvHeap->Cpu(s.ssaoRaw.rtv);
         cmd->OMSetRenderTargets(1, &rawRtv, FALSE, nullptr);
@@ -792,7 +1010,7 @@ f64 Renderer::Impl::DrawScene(ID3D12GraphicsCommandList* cmd, const FrameView& v
                                       .width = width,
                                       .height = height,
                                       .lastFrameValid = s.historyValid,
-                                      .lastFrame = s.srvHeap->Gpu(s.taa[s.taaIndex ^ 1u].srv),
+                                      .lastFrame = s.srvHeap->Gpu(s.options.dlss != DlssMode::Off ? s.upscaled.srv : s.taa[s.taaIndex ^ 1u].srv),
                                       .depth = depthSrv};
         XMStoreFloat3(&riverView.sunDirection, XMVector3Normalize(XMLoadFloat3(&view.sunDirection)));
         s.riverRenderer->Record(cmd, *s.uploadRing, *view.river, riverView);
@@ -803,12 +1021,58 @@ f64 Renderer::Impl::DrawScene(ID3D12GraphicsCommandList* cmd, const FrameView& v
     s.Transition(cmd, s.hdr, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     s.gpuTimer.Mark(cmd, GpuTimer::Scene);
 
-    // 4. TAA: resolve into this frame's history target (ping-pong).
-    const bool taaOn = view.debugView != 3;
-    Impl::ScreenTarget& resolved = taaOn ? s.taa[s.taaIndex] : s.hdr;
-    const Impl::ScreenTarget& history = s.taa[s.taaIndex ^ 1u];
+    // 4. DLSS needs to know how everything moved on the screen: the still world from its depth, the rest drawn.
+    const bool dlssOn = s.options.dlss != DlssMode::Off;
+    if (postReady && (dlssOn || s.options.generatedFrames > 0)) {
+        s.Transition(cmd, s.velocity, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        const D3D12_CPU_DESCRIPTOR_HANDLE velocityRtv = s.rtvHeap->Cpu(s.velocity.rtv);
+        cmd->OMSetRenderTargets(1, &velocityRtv, FALSE, nullptr);
+        s.postProcess->Velocity(cmd, depthSrv);
+        if (!s.cut) {
+            cmd->OMSetRenderTargets(1, &velocityRtv, FALSE, &readOnlyDsv);
+            s.chunkRenderer->RecordMotion(cmd, *s.uploadRing, {.viewProjection = jitteredViewProjection,
+                                                               .viewProjectionNoJitter = view.viewProjectionCameraRelative,
+                                                               .prevViewProjectionNoJitter = s.prevViewProjection,
+                                                               .cameraPosition = view.cameraPosition,
+                                                               .prevCameraPosition = s.prevCameraPosition,
+                                                               .width = width,
+                                                               .height = height});
+        }
+        s.Transition(cmd, s.velocity, kReadAnywhere);
+        s.chunkRenderer->RememberPoses();
+    }
+
+    // 5. TAA: resolve into this frame's history target (ping-pong). Or DLSS, which has a history of its own.
+    const bool taaOn = !dlssOn && view.debugView != 3;
+    Impl::ScreenTarget* resolvedTarget = taaOn ? &s.taa[s.taaIndex] : &s.hdr;
+    bool upscaledNow = false;
+    if (dlssOn && postReady) {
+        s.Transition(cmd, s.hdr, kReadAnywhere);
+        s.Transition(cmd, s.upscaled, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        const auto done = s.dlss->Upscale(cmd, {.color = s.hdr.resource.Get(),
+                                                .depth = s.depthBuffer.Get(),
+                                                .motion = s.velocity.resource.Get(),
+                                                .output = s.upscaled.resource.Get(),
+                                                .render = s.renderSize,
+                                                .jitterX = s.jitterX,
+                                                .jitterY = s.jitterY,
+                                                .reset = s.cut});
+        cmd->SetDescriptorHeaps(1, shaderHeaps); // it has its own
+        s.Transition(cmd, s.upscaled, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        if (done) {
+            resolvedTarget = &s.upscaled;
+            upscaledNow = true;
+        } else { // this frame is shown as it is, the next ones with TAA
+            NOVA_LOG_WARN("{}; switched off", done.error().message);
+            s.support.dlss = false;
+            s.support.dlssNote = "DLSS stopped working, see nova.log. The next start tries again.";
+            s.reconfigure = true;
+        }
+    }
+    Impl::ScreenTarget& resolved = *resolvedTarget;
     if (postReady) {
         if (taaOn) {
+            const Impl::ScreenTarget& history = s.taa[s.taaIndex ^ 1u];
             s.Transition(cmd, resolved, D3D12_RESOURCE_STATE_RENDER_TARGET);
             const D3D12_CPU_DESCRIPTOR_HANDLE taaRtv = s.rtvHeap->Cpu(resolved.rtv);
             cmd->OMSetRenderTargets(1, &taaRtv, FALSE, nullptr);
@@ -817,10 +1081,11 @@ f64 Renderer::Impl::DrawScene(ID3D12GraphicsCommandList* cmd, const FrameView& v
         }
         s.gpuTimer.Mark(cmd, GpuTimer::Taa);
 
-        // 5. Bloom: threshold + downsample chain, then additive upsampling back to the first level.
-        u32 srcWidth = width, srcHeight = height;
+        // 6. Bloom: threshold + downsample chain, then additive upsampling back to the first level.
+        u32 srcWidth = resolved.width, srcHeight = resolved.height;
         D3D12_GPU_DESCRIPTOR_HANDLE source = s.srvHeap->Gpu(resolved.srv);
-        for (u32 i = 0; i < kBloomLevels; ++i) {
+        const bool bloomOn = view.bloomIntensity > 0.0f;
+        for (u32 i = 0; bloomOn && i < kBloomLevels; ++i) {
             Impl::ScreenTarget& level = s.bloom[i];
             s.Transition(cmd, level, D3D12_RESOURCE_STATE_RENDER_TARGET);
             const D3D12_CPU_DESCRIPTOR_HANDLE levelRtv = s.rtvHeap->Cpu(level.rtv);
@@ -832,7 +1097,7 @@ f64 Renderer::Impl::DrawScene(ID3D12GraphicsCommandList* cmd, const FrameView& v
             srcWidth = level.width;
             srcHeight = level.height;
         }
-        for (u32 i = kBloomLevels - 1; i > 0; --i) {
+        for (u32 i = kBloomLevels - 1; bloomOn && i > 0; --i) {
             Impl::ScreenTarget& target = s.bloom[i - 1];
             s.Transition(cmd, target, D3D12_RESOURCE_STATE_RENDER_TARGET);
             const D3D12_CPU_DESCRIPTOR_HANDLE targetRtv = s.rtvHeap->Cpu(target.rtv);
@@ -841,41 +1106,132 @@ f64 Renderer::Impl::DrawScene(ID3D12GraphicsCommandList* cmd, const FrameView& v
             s.postProcess->BloomUpsample(cmd, s.srvHeap->Gpu(s.bloom[i].srv), s.bloom[i].width, s.bloom[i].height, 1.0f);
             s.Transition(cmd, target, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         }
-        SetViewport(cmd, width, height);
     } else {
         s.gpuTimer.Mark(cmd, GpuTimer::Taa);
     }
     s.gpuTimer.Mark(cmd, GpuTimer::Bloom);
 
-    // 6. Tone map into the back buffer, then the overlay on top.
-    const auto backBufferToTarget =
-        CD3DX12_RESOURCE_BARRIER::Transition(backBuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    cmd->ResourceBarrier(1, &backBufferToTarget);
-    cmd->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    // 7. Tone map into the back buffer, then the overlay on top. With layers the overlay goes into the user
+    // interface's own target.
+    const u32 outputWidth = s.swapChain->Width(), outputHeight = s.swapChain->Height();
+    const bool generating = s.options.generatedFrames > 0; // the presenter fills the back buffers then
+    SetViewport(cmd, outputWidth, outputHeight);
+    D3D12_CPU_DESCRIPTOR_HANDLE picture = rtv;
+    if (generating) {
+        s.Transition(cmd, s.pictureNoUi, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        picture = s.rtvHeap->Cpu(s.pictureNoUi.rtv);
+    } else {
+        const auto backBufferToTarget =
+            CD3DX12_RESOURCE_BARRIER::Transition(backBuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        cmd->ResourceBarrier(1, &backBufferToTarget);
+    }
+    cmd->OMSetRenderTargets(1, &picture, FALSE, nullptr);
     if (postReady) {
-        s.postProcess->Tonemap(cmd, s.srvHeap->Gpu(resolved.srv), s.srvHeap->Gpu(s.bloom[0].srv),
-                               s.srvHeap->Gpu(s.ssaoBlur.srv), view.exposure, view.bloomIntensity,
-                               view.debugView == 3 ? 0u : view.debugView);
+        const bool sameSize = resolved.width == outputWidth && resolved.height == outputHeight;
+        s.postProcess->Tonemap(cmd, s.srvHeap->Gpu(resolved.srv), s.srvHeap->Gpu(s.bloom[0].srv), s.srvHeap->Gpu(s.ssaoBlur.srv),
+                               {.exposure = view.exposure,
+                                .bloomIntensity = view.bloomIntensity,
+                                .debugView = view.debugView == 3 ? 0u : view.debugView,
+                                .sceneWidth = sameSize ? 0 : resolved.width,
+                                .sceneHeight = sameSize ? 0 : resolved.height,
+                                .hdr = s.options.hdr,
+                                .paperWhiteNits = s.options.paperWhiteNits,
+                                .peakNits = s.support.peakNits,
+                                .raw = generating});
     }
     s.gpuTimer.Mark(cmd, GpuTimer::Tonemap);
-    if (view.drawCrosshair) {
-        cmd->OMSetRenderTargets(1, &rtv, FALSE, &readOnlyDsv);
-        s.overlayPass->RecordCrosshair(cmd, width, height);
+    if (s.Layered()) {
+        s.Transition(cmd, s.ui, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        const D3D12_CPU_DESCRIPTOR_HANDLE uiRtv = s.rtvHeap->Cpu(s.ui.rtv);
+        constexpr float kNothing[4] = {};
+        cmd->ClearRenderTargetView(uiRtv, kNothing, 0, nullptr);
+        cmd->OMSetRenderTargets(1, &uiRtv, FALSE, nullptr);
     }
-    const D3D12_RESOURCE_BARRIER endOfFrame[] = {
-        CD3DX12_RESOURCE_BARRIER::Transition(s.shadowMap.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                                             D3D12_RESOURCE_STATE_DEPTH_WRITE),
-        CD3DX12_RESOURCE_BARRIER::Transition(s.depthBuffer.Get(),
-                                             D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                                             D3D12_RESOURCE_STATE_DEPTH_WRITE)};
-    cmd->ResourceBarrier(2, endOfFrame);
+    if (view.drawCrosshair) {
+        (s.Layered() ? s.uiOverlayPass : s.overlayPass)->RecordCrosshair(cmd, outputWidth, outputHeight);
+    }
+    const auto shadowMapToDepth = CD3DX12_RESOURCE_BARRIER::Transition(s.shadowMap.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                                                       D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    cmd->ResourceBarrier(1, &shadowMapToDepth);
 
     // Next frame reprojects against this one.
     s.prevViewProjection = view.viewProjectionCameraRelative;
     s.prevCameraPosition = view.cameraPosition;
-    s.historyValid = postReady && taaOn;
+    s.historyValid = postReady && (taaOn || upscaledNow);
     s.taaIndex ^= 1u;
     return sceneMs;
+}
+
+u32 Renderer::Impl::FinishLayers(ID3D12GraphicsCommandList* cmd, const FrameView& view) {
+    const bool pictures = !view.images.empty(); // the main menu: there is no scene
+    SetViewport(cmd, swapChain->Width(), swapChain->Height()); // ImGui leaves the clipping of its last window
+    Transition(cmd, ui, kReadAnywhere);
+    constexpr float kBlack[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    if (options.generatedFrames == 0) {
+        const D3D12_CPU_DESCRIPTOR_HANDLE target = swapChain->Rtv(BackBufferIndex());
+        cmd->OMSetRenderTargets(1, &target, FALSE, nullptr);
+        postProcess->Composite(cmd, srvHeap->Gpu(ui.srv), options.hdr, options.paperWhiteNits, pictures);
+        return 0;
+    }
+
+    PresentSlot& slot = presentSlots[presentSlot];
+    if (!pictures) {
+        Transition(cmd, pictureNoUi, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        Transition(cmd, slot.drawn, D3D12_RESOURCE_STATE_COPY_DEST);
+        cmd->CopyResource(slot.drawn.resource.Get(), pictureNoUi.resource.Get());
+    }
+    Transition(cmd, slot.drawn, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    const D3D12_CPU_DESCRIPTOR_HANDLE target = rtvHeap->Cpu(slot.drawn.rtv);
+    if (pictures) {
+        cmd->ClearRenderTargetView(target, kBlack, 0, nullptr);
+    }
+    cmd->OMSetRenderTargets(1, &target, FALSE, nullptr);
+    postProcess->Composite(cmd, srvHeap->Gpu(ui.srv), options.hdr, options.paperWhiteNits, pictures);
+
+    u32 made = 0;
+    const bool generate = !pictures && !view.inMenu && historyValid;
+    if (generate) {
+        Transition(cmd, slot.drawn, kReadAnywhere);
+        Transition(cmd, pictureNoUi, kReadAnywhere);
+        Dlss::GenerateInputs in{.picture = slot.drawn.resource.Get(),
+                                .pictureNoUi = pictureNoUi.resource.Get(),
+                                .ui = options.hdr ? nullptr : ui.resource.Get(), // it has to be in the picture's encoding
+                                .depth = depthBuffer.Get(),
+                                .motion = velocity.resource.Get(),
+                                .count = options.generatedFrames,
+                                .hdr = options.hdr,
+                                .reset = cut || !generatedLast,
+                                .jitterX = jitterX,
+                                .jitterY = jitterY,
+                                .projection = view.projection,
+                                .clipToPrevClip = clipToPrevClip,
+                                .cameraPosition = view.cameraPosition,
+                                .cameraRight = view.cameraRight,
+                                .cameraForward = view.cameraForward,
+                                .nearZ = view.cameraNear,
+                                .fovY = view.cameraFovY,
+                                .aspect = static_cast<f32>(swapChain->Width()) / static_cast<f32>(swapChain->Height())};
+        XMStoreFloat3(&in.cameraUp, XMVector3Cross(XMLoadFloat3(&view.cameraForward), XMLoadFloat3(&view.cameraRight)));
+        for (; made < options.generatedFrames; ++made) {
+            ScreenTarget& output = slot.generated[made];
+            Transition(cmd, output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            in.output = output.resource.Get();
+            in.index = made + 1;
+            const auto done = dlss->Generate(cmd, in);
+            Transition(cmd, output, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            if (!done) {
+                GiveUpGenerating(done.error());
+                break;
+            }
+        }
+        // After a cut there is nothing to go between: the frame before has nothing to do with this one.
+        made = in.reset || made < options.generatedFrames ? 0 : made;
+        ID3D12DescriptorHeap* heaps[] = {srvHeap->Get()};
+        cmd->SetDescriptorHeaps(1, heaps);
+    }
+    generatedLast = generate && support.maxGeneratedFrames > 0;
+    Transition(cmd, slot.drawn, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    return made;
 }
 
 // A frame of pictures only (the main menu). What was uploaded meanwhile is still prepared, so the world
@@ -889,11 +1245,16 @@ void Renderer::Impl::DrawImages(ID3D12GraphicsCommandList* cmd, const FrameView&
     for (u32 pass = GpuTimer::Uploads; pass < GpuTimer::Overlay; ++pass) {
         gpuTimer.Mark(cmd, static_cast<GpuTimer::Pass>(pass)); // every mark is read back
     }
-    const u32 index = swapChain->CurrentBackBufferIndex();
-    const auto toTarget = CD3DX12_RESOURCE_BARRIER::Transition(swapChain->BackBuffer(index), D3D12_RESOURCE_STATE_PRESENT,
-                                                               D3D12_RESOURCE_STATE_RENDER_TARGET);
-    cmd->ResourceBarrier(1, &toTarget);
-    const D3D12_CPU_DESCRIPTOR_HANDLE target = swapChain->UiRtv(index);
+    const u32 index = BackBufferIndex();
+    if (options.generatedFrames == 0) {
+        const auto toTarget = CD3DX12_RESOURCE_BARRIER::Transition(swapChain->BackBuffer(index), D3D12_RESOURCE_STATE_PRESENT,
+                                                                   D3D12_RESOURCE_STATE_RENDER_TARGET);
+        cmd->ResourceBarrier(1, &toTarget);
+    }
+    if (Layered()) {
+        Transition(cmd, ui, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    }
+    const D3D12_CPU_DESCRIPTOR_HANDLE target = Layered() ? rtvHeap->Cpu(ui.rtv) : swapChain->UiRtv(index);
     constexpr float kBlack[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     cmd->ClearRenderTargetView(target, kBlack, 0, nullptr);
     cmd->OMSetRenderTargets(1, &target, FALSE, nullptr);
@@ -908,8 +1269,18 @@ void Renderer::RenderFrame(const FrameView& view) {
     Impl& s = *m_impl;
     NOVA_PROFILE_ZONE("Renderer::RenderFrame");
 
+    if (s.reconfigure) {
+        s.ApplyDisplayOptions();
+    }
     Stopwatch waitClock;
-    s.swapChain->WaitForNextFrame();
+    if (s.presenter) {
+        s.presentSlot = s.presenter->WaitForRoom();
+        if (FAILED(s.presenter->Status())) {
+            s.HandleDeviceLost(s.presenter->Status(), "IDXGISwapChain::Present");
+        }
+    } else {
+        s.swapChain->WaitForNextFrame();
+    }
 
     Impl::FrameContext& frame = s.frames[s.frameCounter % kFramesInFlight];
     s.graphicsQueue->WaitForFence(frame.fenceValue); // GPU is done with this allocator
@@ -930,6 +1301,19 @@ void Renderer::RenderFrame(const FrameView& view) {
     NOVA_HR_VERIFY(cmd->Reset(frame.allocator.Get(), nullptr));
     s.gpuTimer.BeginFrame(cmd, static_cast<u32>(s.frameCounter % kFramesInFlight));
 
+    // New sizes: DLSS prepares itself on the GPU. A failure shows when it is used.
+    if (std::exchange(s.makeUpscaler, false)) {
+        if (const auto made = s.dlss->CreateUpscaler(cmd, s.options.dlss, s.renderSize, s.resolvedSize); !made) {
+            NOVA_LOG_WARN("{}", made.error().message);
+        }
+    }
+    if (std::exchange(s.makeGenerator, false)) {
+        const Extent2D output{s.swapChain->Width(), s.swapChain->Height()};
+        if (const auto made = s.dlss->CreateGenerator(cmd, s.swapChain->BufferFormat(), s.renderSize, output); !made) {
+            NOVA_LOG_WARN("{}", made.error().message);
+        }
+    }
+
     // Copies first: meshes uploaded this frame are drawn this frame.
     const u64 releaseFence = s.graphicsQueue->NextFenceValue();
     s.chunkRenderer->ProcessUploads(cmd, *s.uploadRing, kUploadBudgetBytesPerFrame, releaseFence);
@@ -943,14 +1327,21 @@ void Renderer::RenderFrame(const FrameView& view) {
     } else {
         s.DrawImages(cmd, view, releaseFence, completed);
     }
-    const u32 backBufferIndex = s.swapChain->CurrentBackBufferIndex();
-    ID3D12Resource* backBuffer = s.swapChain->BackBuffer(backBufferIndex);
+    const u32 backBufferIndex = s.BackBufferIndex();
     if (s.uiCallback && view.images.empty()) {
-        const D3D12_CPU_DESCRIPTOR_HANDLE uiRtv = s.swapChain->UiRtv(backBufferIndex);
+        const D3D12_CPU_DESCRIPTOR_HANDLE uiRtv = s.Layered() ? s.rtvHeap->Cpu(s.ui.rtv) : s.swapChain->UiRtv(backBufferIndex);
         cmd->OMSetRenderTargets(1, &uiRtv, FALSE, nullptr);
         SetViewport(cmd, s.swapChain->Width(), s.swapChain->Height());
         s.uiCallback(cmd);
     }
+    const u32 generated = s.Layered() ? s.FinishLayers(cmd, view) : 0;
+    if (view.images.empty()) { // DLSS was the last to read it
+        const auto depthToWrite = CD3DX12_RESOURCE_BARRIER::Transition(s.depthBuffer.Get(), kDepthRead, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        cmd->ResourceBarrier(1, &depthToWrite);
+    }
+    // Where the finished picture is.
+    ID3D12Resource* backBuffer = s.presenter ? s.presentSlots[s.presentSlot].drawn.resource.Get() : s.swapChain->BackBuffer(backBufferIndex);
+    const D3D12_RESOURCE_STATES finishedState = s.presenter ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_RENDER_TARGET;
     s.gpuTimer.Mark(cmd, GpuTimer::Overlay);
     s.gpuTimer.EndFrame(cmd);
 
@@ -959,7 +1350,7 @@ void Renderer::RenderFrame(const FrameView& view) {
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT screenshotFootprint{};
     const u32 shotWidth = s.swapChain->Width();
     const u32 shotHeight = s.swapChain->Height();
-    D3D12_RESOURCE_STATES backBufferState = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    D3D12_RESOURCE_STATES backBufferState = finishedState;
     if (s.screenshotPath) {
         const D3D12_RESOURCE_DESC bbDesc = backBuffer->GetDesc();
         UINT64 totalBytes = 0;
@@ -969,25 +1360,27 @@ void Renderer::RenderFrame(const FrameView& view) {
         NOVA_HR_VERIFY(s.device->Get()->CreateCommittedResource(&readbackHeap, D3D12_HEAP_FLAG_NONE, &bufferDesc,
                                                                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                                                 IID_PPV_ARGS(&screenshotBuffer)));
-        const auto toCopySource = CD3DX12_RESOURCE_BARRIER::Transition(backBuffer, D3D12_RESOURCE_STATE_RENDER_TARGET,
-                                                                      D3D12_RESOURCE_STATE_COPY_SOURCE);
-        cmd->ResourceBarrier(1, &toCopySource);
+        if (backBufferState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+            const auto toCopySource = CD3DX12_RESOURCE_BARRIER::Transition(backBuffer, backBufferState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            cmd->ResourceBarrier(1, &toCopySource);
+        }
         const CD3DX12_TEXTURE_COPY_LOCATION dst(screenshotBuffer.Get(), screenshotFootprint);
         const CD3DX12_TEXTURE_COPY_LOCATION src(backBuffer, 0);
         cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
         backBufferState = D3D12_RESOURCE_STATE_COPY_SOURCE;
     }
 
-    const auto toPresent =
-        CD3DX12_RESOURCE_BARRIER::Transition(backBuffer, backBufferState, D3D12_RESOURCE_STATE_PRESENT);
-    cmd->ResourceBarrier(1, &toPresent);
+    if (!s.presenter) {
+        const auto toPresent = CD3DX12_RESOURCE_BARRIER::Transition(backBuffer, backBufferState, D3D12_RESOURCE_STATE_PRESENT);
+        cmd->ResourceBarrier(1, &toPresent);
+    }
     NOVA_HR_VERIFY(cmd->Close());
 
     ID3D12CommandList* lists[] = {cmd};
     s.graphicsQueue->Execute(lists);
     const f64 recordMs = recordClock.Elapsed() * 1000.0;
 
-    const HRESULT presentResult = s.swapChain->Present(s.vsync);
+    const HRESULT presentResult = s.presenter ? S_OK : s.swapChain->Present(s.vsync);
     if (presentResult == DXGI_ERROR_DEVICE_REMOVED || presentResult == DXGI_ERROR_DEVICE_RESET) {
         s.HandleDeviceLost(presentResult, "IDXGISwapChain::Present");
     }
@@ -997,6 +1390,14 @@ void Renderer::RenderFrame(const FrameView& view) {
 
     frame.fenceValue = s.graphicsQueue->Signal();
     NOVA_ASSERT(frame.fenceValue >= releaseFence);
+    if (s.presenter) {
+        const Impl::PresentSlot& slot = s.presentSlots[s.presentSlot];
+        FramePresenter::Frame pictures{.generatedCount = generated, .drawn = slot.drawn.resource.Get(), .fence = frame.fenceValue, .vsync = s.vsync};
+        for (u32 i = 0; i < generated; ++i) {
+            pictures.generated[i] = slot.generated[i].resource.Get();
+        }
+        s.presenter->Show(pictures);
+    }
     s.uploadRing->FinishFrame(frame.fenceValue);
     ++s.frameCounter;
 
@@ -1029,6 +1430,8 @@ void Renderer::RenderFrame(const FrameView& view) {
         s.stats.rtCompactions = rt.compactions;
         s.stats.rtBytesSavedByCompaction = rt.bytesSavedByCompaction;
     }
+    s.stats.generatedFrames = generated;
+    s.stats.renderSize = s.renderSize;
     s.stats.cpuWaitMs = static_cast<f32>(waitMs);
     s.stats.cpuRecordMs = static_cast<f32>(recordMs);
     s.stats.cpuUploadMs = static_cast<f32>(uploadMs);
@@ -1165,6 +1568,8 @@ void Renderer::FreeShaderDescriptor(u64 cpuHandle) {
 void Renderer::SetUiCallback(std::function<void(ID3D12GraphicsCommandList*)> callback) {
     m_impl->uiCallback = std::move(callback);
 }
+
+void Renderer::WaitForGpu() { m_impl->StopUsingWindow(); }
 
 bool Renderer::RayTracingAvailable() const {
     return m_impl->rayTracing != nullptr && m_impl->chunkRenderer->HasRayTracedPipeline();

@@ -13,7 +13,7 @@ namespace nova::dx12 {
 //
 // Fence values increase monotonically. Signal() returns the value the GPU will reach once
 // everything submitted so far has finished; WaitForFence(v) blocks the CPU until then.
-// Submission is single-threaded for now (the render thread); see Docs/Architecture.md.
+// Submission is single-threaded (the render thread); see Docs/Architecture.md. FramePresenter has a queue of its own.
 class CommandQueue {
 public:
     static Result<std::unique_ptr<CommandQueue>> Create(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type,
@@ -35,6 +35,8 @@ public:
     void Flush();
 
     [[nodiscard]] ID3D12CommandQueue* Get() const { return m_queue.Get(); }
+    // For waiting on another thread, with an event of its own.
+    [[nodiscard]] ID3D12Fence* Fence() const { return m_fence.Get(); }
     [[nodiscard]] D3D12_COMMAND_LIST_TYPE Type() const { return m_type; }
 
 private:

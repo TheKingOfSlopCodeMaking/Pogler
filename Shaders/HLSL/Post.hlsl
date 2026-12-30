@@ -1,6 +1,6 @@
 // Post.hlsl - full-screen passes, all sharing one root signature:
 //   sky (into the HDR scene target, first), SSAO + blur (from the prepass depth), TAA resolve,
-//   bloom down/upsampling, and tone mapping into the sRGB back buffer.
+//   bloom down/upsampling, velocity (for DLSS), and tone mapping into the sRGB or the HDR10 back buffer.
 //
 // Bindings: b0 = 32 root constants (per pass, see each shader), b1 = per-frame camera data
 // (upload ring), t0..t3 = one SRV table each, s0 = linear clamp sampler.
@@ -330,9 +330,22 @@ float4 PSBloomUpsample(FullscreenOutput input) : SV_Target
 }
 
 // ---------------------------------------------------------------------------------------------
+// Velocity (for DLSS). t0 = depth. Where what a pixel shows was in the last frame, minus where it is, in
+// pixels, without the jitter. Things that move by themselves are drawn over it (VoxelMotion.hlsl).
+
+float2 PSVelocity(FullscreenOutput input) : SV_Target
+{
+    const float3 p = PositionFromDepth(input.uv, DepthAt0(int2(input.position.xy))); // the sky: very far away
+    const float4 before = mul(float4(p + g_CameraDelta, 1.0), g_PrevViewProjectionNoJitter);
+    const float4 now = mul(float4(p, 1.0), g_ViewProjectionNoJitter);
+    return (before.xy / before.w - now.xy / now.w) * float2(0.5, -0.5) * g_ScreenSize.xy;
+}
+
+// ---------------------------------------------------------------------------------------------
 // Tone mapping. t0 = resolved HDR scene, t1 = bloom (half resolution, upsampled chain),
 // t2 = SSAO (debug view); g_Params0.x = exposure, .y = bloom intensity, .z = debug view
-// (1 = SSAO, 2 = bloom).
+// (1 = SSAO, 2 = bloom), .w = 1 if the target takes encoded colors; g_Params1.xy = size of the scene if it has to be scaled, else 0;
+// HDR only: g_Params1.z = nits of white paper, .w = of the brightest spot.
 
 // ACES filmic curve (Narkowicz' fit): soft highlight roll-off, slight contrast.
 float3 AcesFilm(float3 x)
@@ -341,18 +354,110 @@ float3 AcesFilm(float3 x)
     return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
 }
 
-float4 PSTonemap(FullscreenOutput input) : SV_Target
+// Catmull-Rom with nine bilinear samples: sharper than the hardware's filter when the scene is smaller than
+// the screen.
+float3 SceneScaled(float2 uv, float2 size)
 {
+    const float2 at = uv * size;
+    const float2 center = floor(at - 0.5) + 0.5;
+    const float2 f = at - center;
+    const float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    const float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    const float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    const float2 w3 = f * f * (-0.5 + 0.5 * f);
+    const float2 middle = w1 + w2;
+    const float2 x[3] = {(center - 1.0) / size, (center + w2 / middle) / size, (center + 2.0) / size};
+    const float2 w[3] = {w0, middle, w3};
+    float3 color = 0.0;
+    [unroll] for (int j = 0; j < 3; ++j)
+    {
+        [unroll] for (int i = 0; i < 3; ++i)
+        {
+            color += g_Input0.SampleLevel(g_Linear, float2(x[i].x, x[j].y), 0).rgb * (w[i].x * w[j].y);
+        }
+    }
+    return max(color, 0.0); // the filter overshoots at hard edges
+}
+
+// The scene with its bloom, exposed.
+float3 Exposed(FullscreenOutput input)
+{
+    float3 hdr = g_Params1.x > 0.0 ? SceneScaled(input.uv, g_Params1.xy) : g_Input0.Load(int3(input.position.xy, 0)).rgb;
+    hdr += g_Input1.SampleLevel(g_Linear, input.uv, 0).rgb * g_Params0.y;
+    return hdr * g_Params0.x;
+}
+
+// The debug views, in the same range as the picture (0..1).
+bool DebugView(FullscreenOutput input, out float3 color)
+{
+    color = 0.0;
     if (g_Params0.z > 0.5 && g_Params0.z < 1.5)
     {
-        return float4(g_Input2.Load(int3(input.position.xy, 0)).rrr, 1.0);
+        color = g_Input2.SampleLevel(g_Linear, input.uv, 0).rrr;
     }
-    if (g_Params0.z > 1.5)
+    else if (g_Params0.z > 1.5)
     {
-        return float4(AcesFilm(g_Input1.SampleLevel(g_Linear, input.uv, 0).rgb * g_Params0.y * 8.0), 1.0);
+        color = AcesFilm(g_Input1.SampleLevel(g_Linear, input.uv, 0).rgb * g_Params0.y * 8.0);
     }
-    float3 hdr = g_Input0.Load(int3(input.position.xy, 0)).rgb;
-    hdr += g_Input1.SampleLevel(g_Linear, input.uv, 0).rgb * g_Params0.y;
-    // Output is linear; the sRGB render target view applies the transfer curve.
-    return float4(AcesFilm(hdr * g_Params0.x), 1.0);
+    return g_Params0.z > 0.5;
+}
+
+float4 PSTonemap(FullscreenOutput input) : SV_Target
+{
+    float3 color;
+    if (!DebugView(input, color))
+    {
+        color = AcesFilm(Exposed(input));
+    }
+    // Output is linear; the sRGB render target view applies the transfer curve, if there is one.
+    if (g_Params0.w > 0.5)
+    {
+        color = lerp(color * 12.92, 1.055 * pow(color, 1.0 / 2.4) - 0.055, step(0.0031308, color));
+    }
+    return float4(color, 1.0);
+}
+
+// Linear Rec. 709 color in nits -> HDR10: Rec. 2020 primaries, PQ curve (SMPTE ST 2084).
+float3 ToHdr10(float3 nits)
+{
+    const float3x3 to2020 = {0.627404, 0.329283, 0.043313,
+                             0.069097, 0.919540, 0.011362,
+                             0.016391, 0.088013, 0.895595};
+    const float3 y = pow(saturate(mul(to2020, nits) / 10000.0), 0.1593017578);
+    return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
+}
+
+// The same look as on an ordinary screen up to white paper; what is brighter (the sun, lamps, glints) goes on
+// up to what the screen can do instead of being cut off.
+float4 PSTonemapHdr(FullscreenOutput input) : SV_Target
+{
+    const float paper = g_Params1.z;
+    float3 color;
+    if (!DebugView(input, color))
+    {
+        const float3 x = Exposed(input);
+        const float room = g_Params1.w / paper - 1.0;
+        float3 over = max(x - 0.8, 0.0);
+        over = over * over / (over + 1.0);
+        color = AcesFilm(x) + room * (1.0 - exp(-0.6 * over / room));
+    }
+    return float4(ToHdr10(color * paper), 1.0);
+}
+
+// The user interface over the finished picture. t0 = its colors, sRGB-encoded and premultiplied with alpha;
+// g_Params0.x = 1 for an HDR10 target, .y = nits of white paper, .z = 1 if its alpha is to be ignored.
+float4 PSComposite(FullscreenOutput input) : SV_Target
+{
+    float4 ui = g_Input0.Load(int3(input.position.xy, 0));
+    if (g_Params0.z > 0.5)
+    {
+        ui.a = 1.0;
+    }
+    if (g_Params0.x < 0.5 || ui.a <= 0.0)
+    {
+        return ui;
+    }
+    const float3 encoded = saturate(ui.rgb / ui.a);
+    const float3 color = lerp(encoded / 12.92, pow((encoded + 0.055) / 1.055, 2.4), step(0.04045, encoded));
+    return float4(ToHdr10(color * g_Params0.y) * ui.a, ui.a);
 }

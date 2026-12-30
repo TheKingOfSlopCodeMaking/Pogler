@@ -40,7 +40,6 @@ using namespace DirectX;
 namespace nova {
 namespace {
 
-constexpr f32 kMouseSensitivity = 0.0025f; // radians per pixel
 constexpr f32 kMenuMusicVolume = 1.0f; // as recorded
 constexpr f32 kMenuMusicFadeSeconds = 2.5f; // once the game starts
 constexpr f64 kMaxFrameDelta = 0.25;      // clamp after breakpoints / window drags
@@ -78,13 +77,14 @@ int Application::Run() {
 
     m_clock.Reset();
     while (m_running) {
+        LimitFrameRate();
         const Stopwatch frameClock; // the profile compares this with what the same frame did
         const f64 threadStart = ThreadCpuSeconds();
         m_input.BeginFrame();
         PumpEvents();
 
         const f64 dt = std::min(m_clock.Lap(), kMaxFrameDelta);
-        m_timeSeconds += dt;
+        m_timeSeconds += Paused() ? 0.0 : dt;
         Update(dt);
 
         if (m_minimized) {
@@ -184,6 +184,7 @@ int Application::Run() {
         NOVA_LOG_INFO("Ray tracing: {} BLAS compactions saved {:.1f} MiB in total", r.rtCompactions,
                       static_cast<f64>(r.rtBytesSavedByCompaction) / kMiB);
     }
+    SaveSettings();
     if (m_desc.saveOnExit) {
         SaveWorld();
     } else if (m_studio && !Unattended() && m_studio->Editor().Modified()) {
@@ -228,26 +229,32 @@ Result<void> Application::Initialize() {
     }
     m_platform = std::move(*platform);
 
-    auto window = Window::Create({.title = m_desc.title, .width = m_desc.width, .height = m_desc.height});
+    LoadSettings();
+    auto window = Window::Create({.title = m_desc.title, .width = m_settings.width, .height = m_settings.height});
     if (!window) {
         return std::unexpected(window.error());
     }
     m_window = std::move(*window);
+    if (m_settings.fullscreen) {
+        ApplyWindow();
+    }
 
     const Extent2D size = m_window->PixelSize();
     auto renderer = Renderer::Create({.nativeWindowHandle = m_window->NativeHandle(),
                                       .width = size.width,
                                       .height = size.height,
-                                      .vsync = m_desc.vsync,
+                                      .vsync = m_settings.vsync,
                                       .enableDebugLayer = m_desc.debugLayer,
                                       .enableGpuValidation = m_desc.gpuValidation,
                                       .useWarpAdapter = m_desc.useWarp,
                                       .shaderDirectory = ExecutableDirectory() / "shaders",
-                                      .enableRayTracing = !m_desc.noRayTracing});
+                                      .enableRayTracing = !m_desc.noRayTracing,
+                                      .libraryDirectory = ExecutableDirectory()});
     if (!renderer) {
         return std::unexpected(renderer.error());
     }
     m_renderer = std::move(*renderer);
+    m_renderer->SetDisplayOptions(m_settings.Display());
     if (m_desc.menu && m_desc.modelPath.empty()) {
         OpenMenu();
     }
@@ -370,8 +377,6 @@ Result<void> Application::Initialize() {
         s.bloomThreshold = defaults.bloomThreshold;
         s.bloomIntensity = defaults.bloomIntensity;
         s.debugView = m_desc.debugView;
-        s.rayTracedShadows = true;
-        s.vsync = m_desc.vsync;
         const XMVECTOR toSun = XMVector3Normalize(XMVectorNegate(XMLoadFloat3(&defaults.sunDirection)));
         s.sunElevationDegrees = XMConvertToDegrees(std::asin(XMVectorGetY(toSun)));
         s.sunAzimuthDegrees = XMConvertToDegrees(std::atan2(XMVectorGetX(toSun), XMVectorGetZ(toSun)));
@@ -390,9 +395,10 @@ Result<void> Application::Initialize() {
     }
     m_editor = std::move(*editor);
     m_editor->SetVisible(m_desc.showEditor || (m_studio && !Unattended()));
+    ApplySettings();
 
     NOVA_LOG_INFO("Controls: hold RMB to look | WASD move | Q/E down/up | Shift boost | wheel speed | V vsync | "
-                  "T chat (-help: commands, -editor: build) | F2 ray-traced / shadow-map shadows | N day / night | F1 editor | F5 save world | Esc quit");
+                  "T chat (-help: commands, -editor: build) | F2 ray-traced / shadow-map shadows | N day / night | F1 editor | F5 save world | F11 full screen | Esc menu");
     NOVA_LOG_INFO("Tools (aim with the crosshair): LMB use | 1 explosion | 2 laser (hold) | 3 builder | 4 water "
                   "(hold) | R/F radius");
     return {};
@@ -777,6 +783,15 @@ void Application::PumpEvents() {
             }
             break;
         }
+        case SDL_EVENT_WINDOW_HDR_STATE_CHANGED: // switched in Windows, or another screen
+        case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+            if (m_renderer) {
+                m_renderer->RefreshDisplaySupport();
+                if (m_pauseMenu.IsOpen()) {
+                    m_pauseMenu.Refresh(m_settings, MenuChoices());
+                }
+            }
+            break;
         default:
             break;
         }
@@ -829,8 +844,8 @@ PlayerInput Application::ReadPlayerInput() const {
         in.weapon = m_input.WasKeyPressed(Key::Num1) ? u8{1} : m_input.WasKeyPressed(Key::Num2) ? u8{2} : u8{0};
     }
     if (m_window->RelativeMouseMode()) {
-        in.yaw = m_input.MouseDeltaX() * kMouseSensitivity;
-        in.pitch = -m_input.MouseDeltaY() * kMouseSensitivity;
+        in.yaw = m_input.MouseDeltaX() * MouseTurn();
+        in.pitch = m_input.MouseDeltaY() * MouseTurn() * (m_settings.invertMouse ? 1.0f : -1.0f);
     }
     if (!m_editor->WantsMouse() || m_window->RelativeMouseMode()) {
         in.strike = m_input.IsMouseDown(MouseButton::Left);
@@ -883,7 +898,7 @@ void Application::OpenMenu() {
     // Scripted runs are silent, unless the sound goes to a file (SDL_AUDIO_DRIVER=disk).
     const char* driver = SDL_getenv("SDL_AUDIO_DRIVER");
     const bool audible = !Unattended() || (driver != nullptr && std::string_view(driver) == "disk");
-    m_music = Music::Start(folder / "backround_song.mp3", audible ? kMenuMusicVolume : 0.0f);
+    m_music = Music::Start(folder / "backround_song.mp3", audible ? kMenuMusicVolume * static_cast<f32>(m_settings.musicVolume) / 100.0f : 0.0f);
 }
 
 MenuLayout Application::CurrentMenuLayout() const {
@@ -971,12 +986,19 @@ void Application::RenderMenu() {
 }
 
 void Application::Update(f64 deltaSeconds) {
+    if (!Unattended() && (m_input.WasKeyPressed(Key::F11) || (AltHeld() && m_input.WasKeyPressed(Key::Enter)))) {
+        ToggleFullscreen();
+    }
     if (InMenu()) {
         // The world goes on loading and settling behind the menu; nobody plays yet.
         UpdateMenu(deltaSeconds);
         m_playerInput = {};
         UpdateSystems(deltaSeconds);
         CloseMenuWhenReady();
+        return;
+    }
+    if (m_pauseMenu.IsOpen()) {
+        UpdatePauseMenu(deltaSeconds);
         return;
     }
 
@@ -999,7 +1021,9 @@ void Application::Update(f64 deltaSeconds) {
         } else if (m_studio) {
             m_modelTools.Cancel(m_studio->Editor()); // a stray Esc must not close the workshop
         } else {
-            m_running = false;
+            OpenPauseMenu();
+            UpdatePauseMenu(deltaSeconds);
+            return;
         }
     }
     if (m_input.WasKeyPressed(Key::F1)) {
@@ -1055,8 +1079,8 @@ void Application::Update(f64 deltaSeconds) {
     control.boost = m_input.IsKeyDown(Key::LeftShift) || m_input.IsKeyDown(Key::RightShift);
     control.speedSteps = m_editor->WantsMouse() || m_modelTools.Dragging() || (Building() && m_worldEditor->Holding()) ? 0.0f : m_input.WheelDelta();
     if (looking) {
-        control.yawDelta = m_input.MouseDeltaX() * kMouseSensitivity;
-        control.pitchDelta = -m_input.MouseDeltaY() * kMouseSensitivity;
+        control.yawDelta = m_input.MouseDeltaX() * MouseTurn();
+        control.pitchDelta = m_input.MouseDeltaY() * MouseTurn() * (m_settings.invertMouse ? 1.0f : -1.0f);
     }
     m_cameraController.Update(m_camera, control, static_cast<f32>(deltaSeconds));
 
@@ -1079,6 +1103,28 @@ void Application::Update(f64 deltaSeconds) {
     UpdateSystems(deltaSeconds);
 }
 
+PlayScript::Frame Application::RunPlayScript(f64 deltaSeconds) {
+    const bool loaded = m_player && m_worldSystem->Stats().loadSeconds > 0.0 && m_renderer->LastFrameStats().pendingUploads == 0;
+    PlayScript::Frame frame = loaded ? m_script.Next(deltaSeconds) : PlayScript::Frame{};
+    if (frame.chat) {
+        m_chat.IsOpen() ? m_chat.Close() : m_chat.Open();
+    }
+    if (!frame.say.empty()) {
+        m_chat.Enter(frame.say);
+    }
+    if (frame.shot && !m_desc.screenshotPath.empty()) {
+        std::filesystem::path file = m_desc.screenshotPath;
+        file.replace_filename(std::format("{}-{}.bmp", file.stem().string(), ++m_scriptShots));
+        m_renderer->RequestScreenshot(file);
+        const auto& feet = m_player->Motion().Feet();
+        const auto car = m_debris->CarNow();
+        NOVA_LOG_INFO("--play: picture {} at {:.2f} {:.2f} {:.2f}, state {}, boat {:.1f} m/s, car {:.1f} m/s", m_scriptShots, feet[0] / 40.0,
+                      feet[1] / 40.0, feet[2] / 40.0, static_cast<int>(m_player->Motion().CurrentState()), m_player->BoatSpeed(),
+                      car ? std::hypot(car->velocity.x, car->velocity.y, car->velocity.z) : 0.0f);
+    }
+    return frame;
+}
+
 void Application::UpdateSystems(f64 deltaSeconds) {
     UpdateDayTime(deltaSeconds);
     if (m_scene && !m_actorsStarted) {
@@ -1094,25 +1140,11 @@ void Application::UpdateSystems(f64 deltaSeconds) {
     }
     if (m_player) {
         FrameProfiler::Scope scope(m_cpuProfile, m_sections.tools);
-        if (!m_desc.playScript.empty() && !InMenu()) {
-            const bool loaded = m_worldSystem->Stats().loadSeconds > 0.0 && m_renderer->LastFrameStats().pendingUploads == 0;
-            const PlayScript::Frame frame = loaded ? m_script.Next(deltaSeconds) : PlayScript::Frame{};
+        if (!m_desc.playScript.empty() && !InMenu() && !m_pauseMenu.IsOpen()) {
+            const PlayScript::Frame frame = RunPlayScript(deltaSeconds);
             m_playerInput = frame.input;
-            if (frame.chat) {
-                m_chat.IsOpen() ? m_chat.Close() : m_chat.Open();
-            }
-            if (!frame.say.empty()) {
-                m_chat.Enter(frame.say);
-            }
-            if (frame.shot && !m_desc.screenshotPath.empty()) {
-                std::filesystem::path file = m_desc.screenshotPath;
-                file.replace_filename(std::format("{}-{}.bmp", file.stem().string(), ++m_scriptShots));
-                m_renderer->RequestScreenshot(file);
-                const auto& feet = m_player->Motion().Feet();
-                const auto car = m_debris->CarNow();
-                NOVA_LOG_INFO("--play: picture {} at {:.2f} {:.2f} {:.2f}, state {}, boat {:.1f} m/s, car {:.1f} m/s", m_scriptShots, feet[0] / 40.0,
-                              feet[1] / 40.0, feet[2] / 40.0, static_cast<int>(m_player->Motion().CurrentState()), m_player->BoatSpeed(),
-                              car ? std::hypot(car->velocity.x, car->velocity.y, car->velocity.z) : 0.0f);
+            if (frame.menu.escape) {
+                OpenPauseMenu();
             }
         }
         m_player->Update(deltaSeconds, m_playerInput);
@@ -1218,7 +1250,18 @@ void Application::UpdateEditor(f64 deltaSeconds) {
     } else if (PlayingHero() && !m_player->Driving() && m_player->BoatInReach()) {
         frame.hint = "[E]  Drive the boat";
     }
-    if (!m_editor->Visible()) {
+    MenuPanel menu;
+    if (m_pauseMenu.IsOpen()) {
+        menu = m_pauseMenu.Describe(m_settings, m_window->PixelSize());
+        frame.menu = &menu;
+        frame.hint.clear();
+    }
+    if (m_settings.showFps) {
+        const u32 generated = m_renderer->LastFrameStats().generatedFrames;
+        const f64 fps = m_frameStats.AverageFps();
+        frame.fps = generated == 0 ? std::format("{:.0f} FPS", fps) : std::format("{:.0f} FPS ({:.0f} drawn)", fps * (generated + 1), fps);
+    }
+    if (!m_editor->Visible() || frame.menu) {
         ShowEditor(frame); // hidden: no panels, so skip gathering their data (Phase 9: 0.17 ms per frame)
         return;
     }
@@ -1761,8 +1804,14 @@ void Application::Render() {
     FrameView view;
     XMStoreFloat4x4(&view.viewProjectionCameraRelative, m_camera.ViewProjectionCameraRelative());
     view.cameraPosition = m_camera.Position();
+    XMStoreFloat4x4(&view.projection, m_camera.ProjectionMatrix());
+    view.cameraRight = m_camera.Right();
+    view.cameraForward = m_camera.Forward();
+    view.cameraFovY = m_camera.FovY();
+    view.cameraNear = m_camera.NearZ();
+    view.inMenu = m_pauseMenu.IsOpen();
     view.timeSeconds = static_cast<f32>(m_timeSeconds);
-    view.drawCrosshair = !(m_studio && (Unattended() || EditingModel())) && // clean pictures; edits use the pointer
+    view.drawCrosshair = !m_pauseMenu.IsOpen() && !(m_studio && (Unattended() || EditingModel())) && // clean pictures; edits use the pointer
                          !(PlayingHero() && m_player->Driving()) && !Building();
     const EditorSettings& s = *m_editorSettings;
     view.debugView = static_cast<u8>(s.debugView);
@@ -1788,7 +1837,7 @@ void Application::Render() {
     if (m_net && m_net->Connected()) {
         m_others->GatherLights(view.flashes);
     }
-    view.indirectLight = s.indirectLight;
+    view.indirectLight = s.indirectLight && m_settings.indirectLight;
     if (m_studio) {
         // Light the whole model if it fits, else as much of it as possible around the camera.
         const auto center = [&](u32 voxels, f32 camera, f32 window) {
@@ -1805,9 +1854,9 @@ void Application::Render() {
     view.skyColor = {s.horizonColor[0], s.horizonColor[1], s.horizonColor[2]};
     view.zenithColor = {s.zenithColor[0], s.zenithColor[1], s.zenithColor[2]};
     view.ssaoRadius = s.ssaoRadius;
-    view.ssaoStrength = s.ssaoStrength;
+    view.ssaoStrength = m_settings.ambientOcclusion ? s.ssaoStrength : 0.0f;
     view.bloomThreshold = s.bloomThreshold;
-    view.bloomIntensity = s.bloomIntensity;
+    view.bloomIntensity = m_settings.bloom ? s.bloomIntensity : 0.0f;
     const f32 azimuth = XMConvertToRadians(s.sunAzimuthDegrees);
     const f32 elevation = XMConvertToRadians(s.sunElevationDegrees);
     view.sunDirection = {-std::cos(elevation) * std::sin(azimuth), -std::sin(elevation), -std::cos(elevation) * std::cos(azimuth)};

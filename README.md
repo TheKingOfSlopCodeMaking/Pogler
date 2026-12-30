@@ -11,6 +11,11 @@
 | ![Character in the hills](Docs/Screenshots/hills-character.jpg) | ![Firing the rocket launcher](Docs/Screenshots/rocket-launcher.jpg) |
 | ![The car in the hills](Docs/Screenshots/hills-car.jpg) | ![The car on the motorway](Docs/Screenshots/motorway-car.jpg) |
 
+**Esc** opens the menu: window or full screen, resolution, frame limit, HDR, ray tracing, NVIDIA DLSS with frame generation
+(needs an RTX card), field of view, mouse and more.
+
+![The game menu](Docs/Screenshots/menu.jpg)
+
 ### Buildings
 
 | | |

@@ -43,6 +43,8 @@ add_executable(NovaTests
     Runtime/ChatTests.cpp
     Runtime/CommandLineTests.cpp
     Runtime/MainMenuTests.cpp
+    Runtime/PauseMenuTests.cpp
+    Runtime/SettingsTests.cpp
     Runtime/MultiplayerTests.cpp
     Runtime/PlacedModelsTests.cpp
     Runtime/HeroTests.cpp

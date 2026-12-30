@@ -14,7 +14,7 @@ namespace nova {
 class OverlayPass {
 public:
     static Result<std::unique_ptr<OverlayPass>> Create(ID3D12Device* device, const std::filesystem::path& shaderDirectory,
-                                                       DXGI_FORMAT renderTargetFormat, DXGI_FORMAT depthFormat);
+                                                       DXGI_FORMAT renderTargetFormat);
 
     void RecordCrosshair(ID3D12GraphicsCommandList* cmd, u32 viewportWidth, u32 viewportHeight) const;
 

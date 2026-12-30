@@ -271,7 +271,19 @@ takes seconds to be found (p50 9 s, 26 s before). Loading still has single frame
 ## Main menu and music ✅
 
 - `UI/video_backround.mp4` (in reserve: `UI/Menu.png`), `UI/Play_button.png` and `UI/backround_song.mp3`; see Architecture 4h.
-- Known: no way back to the menu from the game (Esc quits), no volume setting, no other sounds yet.
+- Known: no way back to the main menu from the game, no other sounds yet.
+
+## Game menu, settings, DLSS, HDR ✅ (DLSS and HDR not yet seen on real hardware)
+
+| What | Checked by |
+|---|---|
+| Menu in big pixels (Esc), for mouse and keyboard; the game pauses | `PauseMenuTests`; `--play` runs with pictures of every page |
+| Settings kept in `settings.ini`; full screen, resolution, frame limit, field of view, mouse, music | `SettingsTests`; runs that switch between window and full screen |
+| Render scale, SSAO / indirect light / bloom can be switched off (and cost nothing then) | runs, pictures compared |
+| DLSS upscaling, DLAA and frame generation (up to 4x), with a presenting thread | every path run against a stand-in for NVIDIA's library: sizes, formats, resource states, motion vectors, failure in the middle of a game. **The real library needs an RTX card and was not run** |
+| HDR10 output with its own brightness for menus | run with a screen that only claims to be HDR, pictures converted back and compared with SDR |
+
+Known: no NVIDIA Reflex, so frame generation adds about a frame of delay; fire and smoke have no motion vectors.
 
 ## Hills, chat, in-game editor, multiplayer ✅ (first version)
 

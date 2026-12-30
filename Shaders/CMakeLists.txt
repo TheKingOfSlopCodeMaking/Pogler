@@ -35,6 +35,27 @@ nova_compile_shader(NOVA_SHADER_OUTPUTS
     DEPENDS ${NOVA_SHADER_INCLUDES})
 
 nova_compile_shader(NOVA_SHADER_OUTPUTS
+    SOURCE  "${CMAKE_CURRENT_SOURCE_DIR}/HLSL/VoxelMotion.hlsl"
+    ENTRY   VSMotion
+    PROFILE vs_6_0
+    OUTPUT  VoxelMotion.vs
+    DEPENDS ${NOVA_SHADER_INCLUDES})
+
+nova_compile_shader(NOVA_SHADER_OUTPUTS
+    SOURCE  "${CMAKE_CURRENT_SOURCE_DIR}/HLSL/VoxelMotion.hlsl"
+    ENTRY   VSGrainMotion
+    PROFILE vs_6_0
+    OUTPUT  VoxelGrainMotion.vs
+    DEPENDS ${NOVA_SHADER_INCLUDES})
+
+nova_compile_shader(NOVA_SHADER_OUTPUTS
+    SOURCE  "${CMAKE_CURRENT_SOURCE_DIR}/HLSL/VoxelMotion.hlsl"
+    ENTRY   PSMotion
+    PROFILE ps_6_0
+    OUTPUT  VoxelMotion.ps
+    DEPENDS ${NOVA_SHADER_INCLUDES})
+
+nova_compile_shader(NOVA_SHADER_OUTPUTS
     SOURCE  "${CMAKE_CURRENT_SOURCE_DIR}/HLSL/Overlay.hlsl"
     ENTRY   VSMain
     PROFILE vs_6_0
@@ -107,7 +128,29 @@ nova_compile_shader(NOVA_SHADER_OUTPUTS
     SOURCE  "${CMAKE_CURRENT_SOURCE_DIR}/HLSL/Post.hlsl"
     ENTRY   PSTonemap
     PROFILE ps_6_0
-    OUTPUT  PostTonemap.ps)
+    OUTPUT  PostTonemap.ps
+    DEPENDS ${NOVA_SHADER_INCLUDES})
+
+nova_compile_shader(NOVA_SHADER_OUTPUTS
+    SOURCE  "${CMAKE_CURRENT_SOURCE_DIR}/HLSL/Post.hlsl"
+    ENTRY   PSTonemapHdr
+    PROFILE ps_6_0
+    OUTPUT  PostTonemapHdr.ps
+    DEPENDS ${NOVA_SHADER_INCLUDES})
+
+nova_compile_shader(NOVA_SHADER_OUTPUTS
+    SOURCE  "${CMAKE_CURRENT_SOURCE_DIR}/HLSL/Post.hlsl"
+    ENTRY   PSComposite
+    PROFILE ps_6_0
+    OUTPUT  PostComposite.ps
+    DEPENDS ${NOVA_SHADER_INCLUDES})
+
+nova_compile_shader(NOVA_SHADER_OUTPUTS
+    SOURCE  "${CMAKE_CURRENT_SOURCE_DIR}/HLSL/Post.hlsl"
+    ENTRY   PSVelocity
+    PROFILE ps_6_0
+    OUTPUT  PostVelocity.ps
+    DEPENDS ${NOVA_SHADER_INCLUDES})
 
 nova_compile_shader(NOVA_SHADER_OUTPUTS
     SOURCE  "${CMAKE_CURRENT_SOURCE_DIR}/HLSL/Post.hlsl"

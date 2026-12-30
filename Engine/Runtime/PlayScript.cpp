@@ -73,6 +73,18 @@ Result<PlayScript> PlayScript::Parse(std::string_view text) {
                     step.input.newCar = true;
                 } else if (key == "1" || key == "2") {
                     step.input.weapon = key == "1" ? u8{1} : u8{2};
+                } else if (key == "Esc") {
+                    step.menu.escape = true;
+                } else if (key == "Enter") {
+                    step.menu.enter = true;
+                } else if (key == "Up") {
+                    step.menu.up = true;
+                } else if (key == "Down") {
+                    step.menu.down = true;
+                } else if (key == "Left") {
+                    step.menu.left = true;
+                } else if (key == "Right") {
+                    step.menu.right = true;
                 } else if (key == "shot") {
                     step.shot = true;
                 } else if (key == "T") {
@@ -98,8 +110,9 @@ PlayScript::Frame PlayScript::Next(f64 deltaSeconds) {
         return {};
     }
     const Step& step = m_steps[m_step];
-    Frame frame{step.input, step.shot && m_elapsed == 0.0, step.chat && m_elapsed == 0.0, m_elapsed == 0.0 ? step.say : std::string{}};
+    Frame frame{step.input, step.menu, step.shot && m_elapsed == 0.0, step.chat && m_elapsed == 0.0, m_elapsed == 0.0 ? step.say : std::string{}};
     if (m_elapsed > 0.0) { // turning and pressing happen once
+        frame.menu = {};
         frame.input.use = frame.input.newCar = false;
         frame.input.weapon = 0;
         frame.input.yaw = frame.input.pitch = 0.0f;

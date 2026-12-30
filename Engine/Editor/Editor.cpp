@@ -73,6 +73,8 @@ Result<std::unique_ptr<Editor>> Editor::Create(Window& window, Renderer& rendere
         }
     }
 
+    editor->m_pixelFont = io.Fonts->AddFontDefaultBitmap();
+
     if (!ImGui_ImplSDL3_InitForD3D(window.SdlHandle())) {
         ImGui::DestroyContext();
         return std::unexpected(Error{"ImGui SDL3 backend initialization failed"});
@@ -111,6 +113,7 @@ Editor::~Editor() {
     if (m_frameStarted) {
         ImGui::EndFrame();
     }
+    m_renderer->WaitForGpu(); // the last frames still use the fonts: quitting from the menu always draws text
     ImGui_ImplDX12_Shutdown();
     ImGui_ImplSDL3_Shutdown();
     ImGui::DestroyContext();
@@ -155,6 +158,14 @@ void Editor::Update(EditorFrame& frame) {
         list->AddText(ImGui::GetFont(), size, at, IM_COL32(255, 255, 255, 235), frame.hint.c_str());
     }
     DrawWorldMarks(frame);
+    if (!frame.fps.empty()) {
+        DrawFps(frame.fps);
+    }
+    if (frame.menu) { // nothing else is worked meanwhile
+        m_gamePanels = false;
+        DrawMenu(*frame.menu);
+        return;
+    }
     m_gamePanels = frame.build != nullptr || (frame.chat && frame.chat->open);
     if (frame.build) {
         DrawBuild(*frame.build);

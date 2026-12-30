@@ -1,5 +1,6 @@
 #include "Renderer/PostProcess.h"
 
+#include <algorithm>
 #include <cstring>
 
 #include "Core/Log.h"
@@ -63,19 +64,25 @@ Result<std::unique_ptr<PostProcess>> PostProcess::Create(ID3D12Device* device, c
     struct PsoSpec {
         const char* file;
         DXGI_FORMAT format;
-        bool additive;
+        D3D12_BLEND over; // what is there already is multiplied with it, and the pass added; ZERO = replaced
         bool withDepth;
         dx12::ComPtr<ID3D12PipelineState>* out;
         const wchar_t* name;
     };
     const PsoSpec specs[] = {
-        {"PostSky.ps.cso", formats.hdr, false, true, &pass->m_sky, L"Sky PSO"},
-        {"PostSsao.ps.cso", formats.ao, false, false, &pass->m_ssao, L"SSAO PSO"},
-        {"PostSsaoBlur.ps.cso", formats.ao, false, false, &pass->m_ssaoBlur, L"SSAO Blur PSO"},
-        {"PostTaa.ps.cso", formats.hdr, false, false, &pass->m_taa, L"TAA PSO"},
-        {"PostBloomDown.ps.cso", formats.bloom, false, false, &pass->m_bloomDown, L"Bloom Downsample PSO"},
-        {"PostBloomUp.ps.cso", formats.bloom, true, false, &pass->m_bloomUp, L"Bloom Upsample PSO"},
-        {"PostTonemap.ps.cso", formats.backBuffer, false, false, &pass->m_tonemap, L"Tonemap PSO"},
+        {"PostSky.ps.cso", formats.hdr, D3D12_BLEND_ZERO, true, &pass->m_sky, L"Sky PSO"},
+        {"PostSsao.ps.cso", formats.ao, D3D12_BLEND_ZERO, false, &pass->m_ssao, L"SSAO PSO"},
+        {"PostSsaoBlur.ps.cso", formats.ao, D3D12_BLEND_ZERO, false, &pass->m_ssaoBlur, L"SSAO Blur PSO"},
+        {"PostTaa.ps.cso", formats.hdr, D3D12_BLEND_ZERO, false, &pass->m_taa, L"TAA PSO"},
+        {"PostBloomDown.ps.cso", formats.bloom, D3D12_BLEND_ZERO, false, &pass->m_bloomDown, L"Bloom Downsample PSO"},
+        {"PostBloomUp.ps.cso", formats.bloom, D3D12_BLEND_ONE, false, &pass->m_bloomUp, L"Bloom Upsample PSO"},
+        {"PostVelocity.ps.cso", formats.velocity, D3D12_BLEND_ZERO, false, &pass->m_velocity, L"Velocity PSO"},
+        // Both kinds of screen from the start, so that switching HDR has nothing to compile.
+        {"PostTonemap.ps.cso", formats.backBuffer, D3D12_BLEND_ZERO, false, &pass->m_tonemap, L"Tonemap PSO"},
+        {"PostTonemap.ps.cso", formats.backBufferRaw, D3D12_BLEND_ZERO, false, &pass->m_tonemapRaw, L"Tonemap Raw PSO"},
+        {"PostTonemapHdr.ps.cso", formats.backBufferHdr, D3D12_BLEND_ZERO, false, &pass->m_tonemapHdr, L"Tonemap HDR PSO"},
+        {"PostComposite.ps.cso", formats.backBufferRaw, D3D12_BLEND_INV_SRC_ALPHA, false, &pass->m_composite, L"Composite PSO"},
+        {"PostComposite.ps.cso", formats.backBufferHdr, D3D12_BLEND_INV_SRC_ALPHA, false, &pass->m_compositeHdr, L"Composite HDR PSO"},
     };
     for (const PsoSpec& spec : specs) {
         auto ps = dx12::ShaderBytecode::LoadFromFile(shaderDirectory / spec.file);
@@ -86,11 +93,11 @@ Result<std::unique_ptr<PostProcess>> PostProcess::Create(ID3D12Device* device, c
         pso.PS = ps->Get();
         pso.RTVFormats[0] = spec.format;
         pso.DSVFormat = spec.withDepth ? formats.depth : DXGI_FORMAT_UNKNOWN;
-        if (spec.additive) {
+        if (spec.over != D3D12_BLEND_ZERO) {
             D3D12_RENDER_TARGET_BLEND_DESC& blend = pso.BlendState.RenderTarget[0];
             blend.BlendEnable = TRUE;
             blend.SrcBlend = D3D12_BLEND_ONE;
-            blend.DestBlend = D3D12_BLEND_ONE;
+            blend.DestBlend = spec.over;
             blend.BlendOp = D3D12_BLEND_OP_ADD;
         }
         NOVA_HR_TRY(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(spec.out->GetAddressOf())));
@@ -190,11 +197,23 @@ void PostProcess::BloomUpsample(ID3D12GraphicsCommandList* cmd, D3D12_GPU_DESCRI
 }
 
 void PostProcess::Tonemap(ID3D12GraphicsCommandList* cmd, D3D12_GPU_DESCRIPTOR_HANDLE scene,
-                          D3D12_GPU_DESCRIPTOR_HANDLE bloom, D3D12_GPU_DESCRIPTOR_HANDLE ssao, f32 exposure,
-                          f32 bloomIntensity, u32 debugView) const {
+                          D3D12_GPU_DESCRIPTOR_HANDLE bloom, D3D12_GPU_DESCRIPTOR_HANDLE ssao,
+                          const TonemapParameters& p) const {
     PassConstants c{};
-    c.params0 = {exposure, bloomIntensity, static_cast<f32>(debugView), 0.0f};
-    Draw(cmd, m_tonemap.Get(), c, {scene, bloom, ssao});
+    c.params0 = {p.exposure, p.bloomIntensity, static_cast<f32>(p.debugView), p.raw ? 1.0f : 0.0f};
+    c.params1 = {static_cast<f32>(p.sceneWidth), static_cast<f32>(p.sceneHeight), p.paperWhiteNits, std::max(p.peakNits, p.paperWhiteNits * 1.5f)};
+    Draw(cmd, p.hdr ? m_tonemapHdr.Get() : p.raw ? m_tonemapRaw.Get() : m_tonemap.Get(), c, {scene, bloom, ssao});
+}
+
+void PostProcess::Velocity(ID3D12GraphicsCommandList* cmd, D3D12_GPU_DESCRIPTOR_HANDLE depth) const {
+    Draw(cmd, m_velocity.Get(), PassConstants{}, {depth});
+}
+
+void PostProcess::Composite(ID3D12GraphicsCommandList* cmd, D3D12_GPU_DESCRIPTOR_HANDLE picture, bool hdr, f32 paperWhiteNits,
+                            bool opaque) const {
+    PassConstants c{};
+    c.params0 = {hdr ? 1.0f : 0.0f, paperWhiteNits, opaque ? 1.0f : 0.0f, 0.0f};
+    Draw(cmd, hdr ? m_compositeHdr.Get() : m_composite.Get(), c, {picture});
 }
 
 } // namespace nova

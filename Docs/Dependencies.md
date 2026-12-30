@@ -22,6 +22,7 @@ fetched by CMake `FetchContent` from their official GitHub repositories at the t
 | DXC | ships with the Windows SDK | HLSL → DXIL (SM 6.x) | Windows SDK |
 | Tracy Profiler (optional) | 0.15.1 | CPU zones and frame marks when built with `-DNOVA_TRACY=ON` (on demand: collects only while a Tracy 0.15.x viewer is connected) | FetchContent, only with `NOVA_TRACY=ON` |
 | NVIDIA PhysX | 5.9.1 (`110.3-omni-and-physx-5.9.1`) | Rigid-body physics, collision | Sparse git clone of the `physx/` folder at configure time (cmake/NovaPhysX.cmake); CPU-only static libraries, C++17, /MD |
+| NVIDIA DLSS (NGX SDK), optional | 310.9.16 (`v310.9.16`) | Upscaling, DLAA, frame generation | Partial git clone at configure time (cmake/NovaDlss.cmake): headers, static library, `nvngx_dlss.dll`, `nvngx_dlssg.dll`. Closed source under the NVIDIA RTX SDKs License: passed on only as part of the game, never in this repository |
 
 | Rhai | 1.27 (exact versions in `Rust/Cargo.lock`) | Modelling scripts (`voxel_model`), MIT or Apache-2.0 | crates.io, fetched by Cargo |
 

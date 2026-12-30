@@ -110,6 +110,8 @@ nova_engine_module(nova_renderer
     Renderer/ImagePass.cpp
     Renderer/OverlayPass.cpp
     Renderer/ChunkCuller.cpp
+    Renderer/Dlss.cpp
+    Renderer/FramePresenter.cpp
     Renderer/LightVolume.cpp
     Renderer/PostProcess.cpp
     Renderer/RayTracingScene.cpp
@@ -118,7 +120,7 @@ nova_engine_module(nova_renderer
     Renderer/Renderer.cpp)
 target_link_libraries(nova_renderer
     PUBLIC  nova_core nova_graphics nova_voxel nova_water Microsoft::DirectX-Headers
-    PRIVATE Microsoft::DirectX-Guids d3d12 dxgi dxguid)
+    PRIVATE Microsoft::DirectX-Guids d3d12 dxgi dxguid nova_dlss)
 
 nova_engine_module(nova_interop
     Interop/ModelFile.cpp
@@ -130,7 +132,8 @@ target_link_libraries(nova_interop PUBLIC nova_core nova_voxel PRIVATE nova_rust
 
 nova_engine_module(nova_editor
     Editor/Editor.cpp
-    Editor/GamePanels.cpp)
+    Editor/GamePanels.cpp
+    Editor/MenuPainter.cpp)
 target_link_libraries(nova_editor PUBLIC nova_core nova_graphics nova_voxel nova_renderer nova_platform PRIVATE nova_imgui)
 
 nova_engine_module(nova_net
@@ -140,6 +143,7 @@ target_link_libraries(nova_net PUBLIC nova_core PRIVATE ws2_32)
 nova_engine_module(nova_runtime
     Runtime/Application.cpp
     Runtime/ApplicationBuild.cpp
+    Runtime/ApplicationMenu.cpp
     Runtime/ApplicationNet.cpp
     Runtime/Car.cpp
     Runtime/CharacterMotion.cpp
@@ -159,12 +163,14 @@ nova_engine_module(nova_runtime
     Runtime/Multiplayer.cpp
     Runtime/ObjectLibrary.cpp
     Runtime/ObjectSpec.cpp
+    Runtime/PauseMenu.cpp
     Runtime/PlacedModels.cpp
     Runtime/PlayScript.cpp
     Runtime/Player.cpp
     Runtime/RemotePlayers.cpp
     Runtime/RocketLauncher.cpp
     Runtime/Scene.cpp
+    Runtime/Settings.cpp
     Runtime/WaterSystem.cpp
     Runtime/WorldEditor.cpp
     Runtime/WorldObjects.cpp

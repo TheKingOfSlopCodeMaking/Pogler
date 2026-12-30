@@ -101,7 +101,8 @@ static_assert(kMeshPoolPageBytes >= u64{voxel::kMaxQuadsPerChunk} * voxel::kVert
 Result<std::unique_ptr<ChunkRenderer>> ChunkRenderer::Create(ID3D12Device* device,
                                                               const std::filesystem::path& shaderDirectory,
                                                               DXGI_FORMAT renderTargetFormat, DXGI_FORMAT depthFormat,
-                                                              DXGI_FORMAT shadowDepthFormat, bool rayTracing) {
+                                                              DXGI_FORMAT shadowDepthFormat, DXGI_FORMAT velocityFormat,
+                                                              bool rayTracing) {
     auto vs = dx12::ShaderBytecode::LoadFromFile(shaderDirectory / "VoxelChunk.vs.cso");
     if (!vs) {
         return std::unexpected(vs.error());
@@ -185,6 +186,34 @@ Result<std::unique_ptr<ChunkRenderer>> ChunkRenderer::Create(ID3D12Device* devic
         NOVA_HR_TRY(device->CreateGraphicsPipelineState(&rtPso, IID_PPV_ARGS(&renderer->m_rtPipeline)));
         dx12::SetDebugName(renderer->m_rtPipeline.Get(), L"VoxelChunk RT PSO");
         NOVA_HR_TRY(createForGrains(rtPso, renderer->m_grainRtPipeline));
+    }
+
+    // Motion of what moves by itself: on the surfaces the prepass left. The transform comes from the CPU here, not
+    // from the culling shader, so the depth can differ in the last digits: a small bias towards the camera.
+    {
+        auto motionVs = dx12::ShaderBytecode::LoadFromFile(shaderDirectory / "VoxelMotion.vs.cso");
+        auto grainMotionVs = dx12::ShaderBytecode::LoadFromFile(shaderDirectory / "VoxelGrainMotion.vs.cso");
+        auto motionPs = dx12::ShaderBytecode::LoadFromFile(shaderDirectory / "VoxelMotion.ps.cso");
+        for (const auto* shader : {&motionVs, &grainMotionVs, &motionPs}) {
+            if (!*shader) {
+                return std::unexpected(shader->error());
+            }
+        }
+        NOVA_HR_TRY(device->CreateRootSignature(0, motionVs->Data(), motionVs->Size(), IID_PPV_ARGS(&renderer->m_motionRootSignature)));
+        dx12::SetDebugName(renderer->m_motionRootSignature.Get(), L"VoxelMotion RootSignature");
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC motionPso = pso;
+        motionPso.pRootSignature = renderer->m_motionRootSignature.Get();
+        motionPso.VS = motionVs->Get();
+        motionPso.PS = motionPs->Get();
+        motionPso.RTVFormats[0] = velocityFormat;
+        motionPso.RasterizerState.DepthBias = 256; // reversed-Z: more is nearer
+        motionPso.RasterizerState.SlopeScaledDepthBias = 1.0f;
+        NOVA_HR_TRY(device->CreateGraphicsPipelineState(&motionPso, IID_PPV_ARGS(&renderer->m_motionPipeline)));
+        dx12::SetDebugName(renderer->m_motionPipeline.Get(), L"VoxelMotion PSO");
+        motionPso.VS = grainMotionVs->Get();
+        motionPso.InputLayout = {grainLayout, static_cast<UINT>(std::size(grainLayout))};
+        NOVA_HR_TRY(device->CreateGraphicsPipelineState(&motionPso, IID_PPV_ARGS(&renderer->m_grainMotionPipeline)));
+        dx12::SetDebugName(renderer->m_grainMotionPipeline.Get(), L"VoxelMotion Grain PSO");
     }
 
     // Shadow map pass: depth only from the sun. Both faces cast (thin walls must not leak light),
@@ -371,6 +400,7 @@ Result<void> ChunkRenderer::SetBoxes(BoxSet& set, std::span<const RubbleInstance
         return {};
     }
     set.current = (set.current + 1) % kRubbleBuffers;
+    set.blendBefore = std::max(set.blendBefore - 1.0f, -3.0f); // what was the present pose is the previous one now
     RubbleBuffer& buffer = set.buffers[set.current];
     const u32 count = static_cast<u32>(grains.size());
     if (buffer.capacity < count) {
@@ -757,6 +787,126 @@ void ChunkRenderer::Record(ID3D12GraphicsCommandList* cmd, dx12::UploadRing& rin
                                             static_cast<UINT>(set->count * sizeof(RubbleInstance)), sizeof(RubbleInstance)};
         cmd->IASetVertexBuffers(0, 1, &view);
         cmd->DrawIndexedInstanced(36, set->count, 0, 0, 0);
+    }
+}
+
+void ChunkRenderer::RememberPoses() {
+    for (auto& [id, object] : m_objects) {
+        object.before = object.transform;
+    }
+    m_rubble.blendBefore = m_rubble.blend;
+}
+
+void ChunkRenderer::RecordMotion(ID3D12GraphicsCommandList* cmd, dx12::UploadRing& ring, const MotionContext& context) const {
+    if (!m_quadIndexBufferReady) {
+        return;
+    }
+    struct MotionFrameGpu {
+        XMFLOAT4X4 viewProjection, viewProjectionNoJitter, prevViewProjectionNoJitter;
+        f32 halfSize[2];
+        f32 voxelSize;
+        f32 padding;
+    };
+    const auto frame = ring.Allocate(sizeof(MotionFrameGpu), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+    if (!frame) {
+        return; // everything counts as standing still in this frame
+    }
+    MotionFrameGpu gpu{};
+    XMStoreFloat4x4(&gpu.viewProjection, XMMatrixTranspose(XMLoadFloat4x4(&context.viewProjection)));
+    XMStoreFloat4x4(&gpu.viewProjectionNoJitter, XMMatrixTranspose(XMLoadFloat4x4(&context.viewProjectionNoJitter)));
+    XMStoreFloat4x4(&gpu.prevViewProjectionNoJitter, XMMatrixTranspose(XMLoadFloat4x4(&context.prevViewProjectionNoJitter)));
+    gpu.halfSize[0] = static_cast<f32>(context.width) * 0.5f;
+    gpu.halfSize[1] = static_cast<f32>(context.height) * 0.5f;
+    gpu.voxelSize = voxel::kDefaultVoxelSize;
+    std::memcpy(frame->cpu, &gpu, sizeof(gpu));
+
+    constexpr UINT kMotionFrame = 0, kMotionObject = 1, kMotionWords = 24;
+    const D3D12_INDEX_BUFFER_VIEW ibv = QuadIndexBufferView();
+    cmd->SetGraphicsRootSignature(m_motionRootSignature.Get());
+    cmd->SetGraphicsRootConstantBufferView(kMotionFrame, frame->gpu);
+    cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    cmd->IASetIndexBuffer(&ibv);
+    cmd->SetPipelineState(m_motionPipeline.Get());
+
+    const Frustum frustum = Frustum::FromViewProjection(XMLoadFloat4x4(&context.viewProjection));
+    constexpr f64 kVoxel = static_cast<f64>(voxel::kDefaultVoxelSize);
+    using Rows = std::array<f32, 12>;
+    // Mesh-local meters -> meters relative to a camera.
+    const auto place = [](const ObjectTransform& t, const voxel::ChunkCoord& chunk, const XMFLOAT3& camera) {
+        const auto rotation = RotationOf(t.rotation);
+        const voxel::VoxelCoord o = voxel::ChunkOrigin(chunk);
+        const std::array<f64, 3> origin{o.x * kVoxel, o.y * kVoxel, o.z * kVoxel};
+        const std::array<f64, 3> eye{camera.x, camera.y, camera.z};
+        Rows rows{};
+        for (size_t i = 0; i < 3; ++i) {
+            const auto& r = rotation[i];
+            for (size_t j = 0; j < 3; ++j) {
+                rows[i * 4 + j] = static_cast<f32>(r[j]);
+            }
+            rows[i * 4 + 3] = static_cast<f32>(t.position[i] + r[0] * origin[0] + r[1] * origin[1] + r[2] * origin[2] - eye[i]);
+        }
+        return rows;
+    };
+    for (const auto& [id, object] : m_objects) {
+        if (!object.transform || !object.before) {
+            continue;
+        }
+        const ObjectTransform& now = *object.transform;
+        const ObjectTransform& before = *object.before;
+        const XMFLOAT4 &q = now.rotation, &p = before.rotation;
+        if (now.position == before.position && q.x == p.x && q.y == p.y && q.z == p.z && q.w == p.w) {
+            continue; // stands still: the camera's motion is all there is
+        }
+        for (const Object::Mesh& part : object.meshes) {
+            if (part.index == UINT32_MAX) {
+                continue;
+            }
+            const GpuMesh& mesh = m_meshes[part.index];
+            std::array<Rows, 2> rows{place(now, part.coord, context.cameraPosition), {}};
+            // A ball around its bounds is enough to leave out what is not in the picture.
+            std::array<f32, 3> middle{}, center{};
+            f32 radius = 0.0f;
+            for (size_t i = 0; i < 3; ++i) {
+                middle[i] = static_cast<f32>(mesh.boundsMin[i] + mesh.boundsMax[i]) * 0.5f * voxel::kDefaultVoxelSize;
+                const f32 half = static_cast<f32>(mesh.boundsMax[i] - mesh.boundsMin[i]) * 0.5f * voxel::kDefaultVoxelSize;
+                radius += half * half;
+            }
+            radius = std::sqrt(radius);
+            for (size_t i = 0; i < 3; ++i) {
+                const f32* row = rows[0].data() + i * 4;
+                center[i] = row[0] * middle[0] + row[1] * middle[1] + row[2] * middle[2] + row[3];
+            }
+            if (!frustum.Intersects({center[0], center[1], center[2]}, {radius, radius, radius})) {
+                continue;
+            }
+            rows[1] = place(before, part.coord, context.prevCameraPosition);
+            const D3D12_VERTEX_BUFFER_VIEW view{m_meshPool->Address(mesh.allocation), static_cast<UINT>(mesh.allocation.size),
+                                                sizeof(voxel::ChunkVertex)};
+            static_assert(sizeof(rows) == kMotionWords * sizeof(u32));
+            cmd->IASetVertexBuffers(0, 1, &view);
+            cmd->SetGraphicsRoot32BitConstants(kMotionObject, kMotionWords, rows.data(), 0);
+            cmd->DrawIndexedInstanced(mesh.quadCount * voxel::kIndicesPerQuad, 1, 0, 0, 0);
+        }
+    }
+
+    // Fire and smoke are left out: they have only one pose.
+    if (m_rubble.count > 0) {
+        const RubbleBuffer& buffer = m_rubble.buffers[m_rubble.current];
+        std::array<Rows, 2> rows{};
+        const auto put = [](Rows& to, const XMFLOAT3& camera, f32 blend) {
+            to[0] = camera.x / voxel::kDefaultVoxelSize;
+            to[1] = camera.y / voxel::kDefaultVoxelSize;
+            to[2] = camera.z / voxel::kDefaultVoxelSize;
+            to[3] = blend;
+        };
+        put(rows[0], context.cameraPosition, m_rubble.blend);
+        put(rows[1], context.prevCameraPosition, m_rubble.blendBefore);
+        const D3D12_VERTEX_BUFFER_VIEW view{buffer.resource->GetGPUVirtualAddress(),
+                                            static_cast<UINT>(m_rubble.count * sizeof(RubbleInstance)), sizeof(RubbleInstance)};
+        cmd->SetPipelineState(m_grainMotionPipeline.Get());
+        cmd->IASetVertexBuffers(0, 1, &view);
+        cmd->SetGraphicsRoot32BitConstants(kMotionObject, kMotionWords, rows.data(), 0);
+        cmd->DrawIndexedInstanced(36, m_rubble.count, 0, 0, 0);
     }
 }
 

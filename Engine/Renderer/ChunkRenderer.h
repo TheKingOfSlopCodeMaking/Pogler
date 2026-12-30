@@ -94,6 +94,16 @@ struct ChunkDrawContext {
     ChunkPass pass = ChunkPass::Main;
 };
 
+// For RecordMotion: the pictures of this and the last frame.
+struct MotionContext {
+    DirectX::XMFLOAT4X4 viewProjection{}; // jittered; all of them camera-relative and not transposed
+    DirectX::XMFLOAT4X4 viewProjectionNoJitter{};
+    DirectX::XMFLOAT4X4 prevViewProjectionNoJitter{};
+    DirectX::XMFLOAT3 cameraPosition{};
+    DirectX::XMFLOAT3 prevCameraPosition{};
+    u32 width = 1, height = 1;
+};
+
 // Owns the GPU copies of chunk meshes and draws them.
 //
 // Chunk meshes are suballocated from a GpuMeshPool (large DEFAULT-heap pages); all chunks
@@ -106,7 +116,8 @@ public:
     static Result<std::unique_ptr<ChunkRenderer>> Create(ID3D12Device* device,
                                                          const std::filesystem::path& shaderDirectory,
                                                          DXGI_FORMAT renderTargetFormat, DXGI_FORMAT depthFormat,
-                                                         DXGI_FORMAT shadowDepthFormat, bool rayTracing);
+                                                         DXGI_FORMAT shadowDepthFormat, DXGI_FORMAT velocityFormat,
+                                                         bool rayTracing);
 
     // Meshes uploaded from now on also get ray tracing structures. Takes descriptors from `heap`
     // so that reflections can read the meshes that rays hit.
@@ -156,6 +167,12 @@ public:
 
     // Draws the chunks of a pass. The render target and depth buffer must be bound.
     void Record(ID3D12GraphicsCommandList* cmd, dx12::UploadRing& ring, const ChunkDrawContext& context);
+
+    // Draws how what moves by itself moved since the last RememberPoses(), over the velocity of the still
+    // world (DLSS needs it). The velocity target and the depth buffer, read-only, must be bound.
+    void RecordMotion(ID3D12GraphicsCommandList* cmd, dx12::UploadRing& ring, const MotionContext& context) const;
+    // At the end of a frame: its poses are what the next one's motion starts from.
+    void RememberPoses();
 
     [[nodiscard]] const ChunkRenderStats& Stats() const { return m_stats; }
 
@@ -211,6 +228,7 @@ private:
     static_assert(sizeof(ObjectGpu) == 80);
     struct Object { // something that moves
         std::optional<ObjectTransform> transform;
+        std::optional<ObjectTransform> before; // in the last frame (see RememberPoses)
         u32 slot = 0;
         struct Mesh {
             voxel::ChunkCoord coord;
@@ -305,10 +323,14 @@ private:
         size_t current = 0;
         u32 count = 0;
         f32 blend = 1.0f;
+        f32 blendBefore = 1.0f; // in the last frame, seen from the present poses
     };
     Result<void> SetBoxes(BoxSet& set, std::span<const RubbleInstance> boxes);
     BoxSet m_rubble;
     BoxSet m_particles;
+    dx12::ComPtr<ID3D12RootSignature> m_motionRootSignature;
+    dx12::ComPtr<ID3D12PipelineState> m_motionPipeline;
+    dx12::ComPtr<ID3D12PipelineState> m_grainMotionPipeline;
     dx12::ComPtr<ID3D12PipelineState> m_grainPipeline;
     dx12::ComPtr<ID3D12PipelineState> m_grainShadowPipeline;
     dx12::ComPtr<ID3D12PipelineState> m_grainPrepassPipeline;

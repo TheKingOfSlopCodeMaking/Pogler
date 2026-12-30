@@ -91,6 +91,9 @@ endif()
 # --- NVIDIA PhysX 5: rigid bodies, collision (see cmake/NovaPhysX.cmake) -------------------
 include(NovaPhysX)
 
+# --- NVIDIA DLSS: upscaling and frame generation, optional (see cmake/NovaDlss.cmake) ----------
+include(NovaDlss)
+
 # --- Catch2: unit tests --------------------------------------------------------------------
 if(NOVA_BUILD_TESTS)
     set(CATCH_INSTALL_DOCS OFF CACHE BOOL "" FORCE)

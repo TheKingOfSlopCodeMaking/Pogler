@@ -9,6 +9,7 @@
 // Conventions: left-handed, +Y up, reversed-Z (GREATER), linear color into an sRGB target.
 
 #include "Lighting.hlsli"
+#include "Grain.hlsli"
 
 #define VOXEL_CHUNK_ROOT_SIGNATURE \
     "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT), " \
@@ -152,49 +153,22 @@ VSOutput VSMain(VSInput input)
     return output;
 }
 
-// One box of rubble per instance (Engine/Renderer/RubbleInstance.h). ChunkConstants holds, instead of a
-// transform: g_Row0 = camera (voxels) and how far to blend from the previous to the present pose.
-struct GrainInput
-{
-    float3 previous         : PREVIOUS; // center, voxels
-    float3 position         : POSITION;
-    float4 previousRotation : PREVROTATION;
-    float4 rotation         : ROTATION;
-    int4   origin           : ORIGIN; // for the color; w = material
-    uint4  size             : SIZE;   // voxels; w = drawn smaller by that many 255ths
-    uint   vertex           : SV_VertexID;
-};
-
+// One box of rubble per instance (Grain.hlsli). ChunkConstants holds, instead of a transform: g_Row0 = camera
+// (voxels) and how far to blend from the previous to the present pose.
 [RootSignature(VOXEL_CHUNK_ROOT_SIGNATURE)]
 VSOutput VSGrain(GrainInput input)
 {
-    // Four corners per face, wound like the quads of a chunk.
-    static const uint2 kCorner[4] = {uint2(0, 0), uint2(1, 0), uint2(1, 1), uint2(0, 1)};
     const uint face = input.vertex >> 2;
-    const uint axis = face >> 1;
-    const bool negative = (face & 1) != 0;
-    const uint corner = input.vertex & 3;
-    const uint2 c = kCorner[negative ? 3 - corner : corner];
-    float3 unit = 0.0;
-    unit[axis] = negative ? 0.0 : 1.0;
-    unit[(axis + 1) % 3] = c.x;
-    unit[(axis + 2) % 3] = c.y;
-
-    const float blend = g_Row0.w;
-    const float4 from = dot(input.previousRotation, input.rotation) < 0.0 ? -input.previousRotation : input.previousRotation;
-    const float4 q = normalize(lerp(from, input.rotation, blend));
-    const float3 size = float3(input.size.xyz);
-    float3 p = (unit - 0.5) * size * (1.0 - float(input.size.w) / 255.0);
-    p += 2.0 * cross(q.xyz, cross(q.xyz, p) + q.w * p);
-    const float3 n = kFaceNormal[face];
+    const float3 unit = GrainCorner(input.vertex);
+    const float4 q = GrainRotation(input, g_Row0.w);
 
     VSOutput output;
-    output.relPosition   = (lerp(input.previous, input.position, blend) - g_Row0.xyz + p) * g_VoxelSize;
+    output.relPosition   = GrainPoint(input, unit, q, g_Row0.w, g_Row0.xyz) * g_VoxelSize;
     output.position      = mul(float4(output.relPosition, 1.0), g_ViewProjection);
-    output.localPosition = unit * size + float3(input.origin.xyz);
+    output.localPosition = unit * float3(input.size.xyz) + float3(input.origin.xyz);
     output.viewDepth     = output.position.w;
     output.face          = face;
-    output.worldNormal   = n + 2.0 * cross(q.xyz, cross(q.xyz, n) + q.w * n);
+    output.worldNormal   = Rotate(q, kFaceNormal[face]);
     output.material      = uint(input.origin.w) & 0xFFFFu;
     output.ao            = 1.0;
     return output;

@@ -33,8 +33,13 @@ Requirements and installation: [Docs/Building.md](Building.md).
 ```
 
 Controls: hold right mouse button to look, WASD to move, Q/E for down/up, Shift to boost, mouse
-wheel to change speed, V to toggle vsync, F5 to save, Esc to quit. Tools: left mouse to use,
+wheel to change speed, V to toggle vsync, F5 to save, F11 for full screen, Esc for the menu. Tools: left mouse to use,
 1 explosion, 2 laser, 3 builder, 4 water, R/F radius.
+
+**Esc** opens the game's menu, with the mouse or the arrow keys and Enter; the game stands still meanwhile, unless
+you are playing together. *Display*: window or full screen, resolution, V-Sync, frame limit, HDR. *Graphics*: NVIDIA
+DLSS, frame generation, render scale, ray tracing, contact shadows, bounced light, glow. *Game*: field of view, mouse,
+music. What the computer cannot do is grey and says why. The settings are kept in `settings.ini` next to the program.
 
 Started without options (or with `--menu`), the game opens in its main menu: PLAY or Enter starts, Esc quits. The
 background is `UI/Menu.png`; a video (`UI/video_backround.mp4`) and a song (`UI/backround_song.mp3`) are used if you put them there.

@@ -9,6 +9,16 @@ in the log.
 Update the graphics driver. On laptops with two GPUs NOVA already asks DXGI for the
 high-performance GPU. To run anyway, use `--warp` (CPU rendering; slow).
 
+### DLSS or frame generation is grey in the menu
+The menu says why. DLSS needs a GeForce RTX card and a current driver; frame generation an RTX 40 or 50 and
+*Settings → System → Display → Graphics → Hardware-accelerated GPU scheduling* switched on (restart Windows).
+"This build of the game was made without DLSS": the SDK was not downloaded, run `Tools\build.ps1` again with network
+access. `nvngx_dlss.dll` and `nvngx_dlssg.dll` must lie next to the program. `nova.log` has a line "DLSS: ..." with
+NVIDIA's result codes.
+
+### HDR is grey in the menu
+Windows must show HDR on that screen: *Settings → System → Display → Use HDR*, or Win+Alt+B. The menu notices it at once.
+
 ### "Cannot open shader '...\shaders\DebugScene.vs.cso'"
 The executable was copied without its `shaders` folder, or the `nova_shaders` target was not
 built. Rebuild with `.\Tools\build.ps1` and run the executable from `build\<config>\bin`.

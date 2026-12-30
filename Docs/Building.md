@@ -41,8 +41,8 @@ From any PowerShell window in the repository root (the script loads the MSVC env
 | `.\Tools\build.ps1 -Clean` | Delete `build\<config>` first |
 
 The first configure downloads the dependencies, including the `physx/` folder of NVIDIA PhysX
-(about 32 MB), and the first build compiles PhysX from source (several minutes). Later builds are
-incremental.
+(about 32 MB), and NVIDIA's DLSS SDK (about 75 MB), and the first build compiles PhysX from source (several
+minutes). Later builds are incremental. Without DLSS: `cmake --preset release -DNOVA_DLSS=OFF`.
 
 Manual equivalent, from a *Developer PowerShell for VS* (x64):
 
@@ -66,6 +66,8 @@ build/<config>/
   bin/NovaTests.exe       C++ tests (Catch2)
   bin/shaders/*.cso       compiled shaders, loaded at runtime
   bin/nova.log            log of the last sandbox run
+  bin/settings.ini        what the player set in the game's menu (delete it for the defaults)
+  bin/nvngx_dlss*.dll     NVIDIA DLSS; belong next to the program when it is passed on
   cargo/                  Cargo target directory for the engine build
 ```
 
@@ -78,7 +80,7 @@ build/<config>/
 Controls: hold **right mouse button** to look · **W A S D** move · **Q / E** down / up ·
 **Shift** boost · **mouse wheel** change speed · **V** toggle vsync · **T** ray-traced / shadow-map
 shadows (DXR GPUs) · **N** day / night (the time runs there in about 5 seconds) · **F1** editor · **F5** save the world ·
-**Esc** quit.
+**F11** or **Alt+Enter** full screen · **Esc** the menu (settings, quit).
 
 Tools (aim with the crosshair in the middle of the screen): **left mouse** use the tool ·
 **1** explosion · **2** laser (hold) · **3** builder (places concrete) · **4** water (hold, pours
@@ -99,7 +101,7 @@ default 12; it is not stored in the world file),
 `--terrain` (the generated terrain world; started without any option, the program shows the menu and plays
 `Scenes\hills.scene` if that file lies next to the executable, as in the playtest folders),
 `--play "STEPS"` (scripted play in such a scene, then exit: `W+Shift 1.5` holds keys for seconds, keys are
-`W A S D Shift Space LMB E wait`, `look YAW PITCH` turns, `T` opens the chat, `say TEXT` says something there (also commands), `shot` saves a numbered picture beside `--screenshot`),
+`W A S D Shift Space LMB E wait` and, for the game's menu, `Esc Up Down Left Right Enter`, `look YAW PITCH` turns, `T` opens the chat, `say TEXT` says something there (also commands), `shot` saves a numbered picture beside `--screenshot`),
 `--no-water` (leave the demo tank empty), `--no-rt` (never use DXR ray tracing), `--editor` (start with the editor visible), `--debug-view ssao|bloom|notaa` (show the SSAO or the
 bloom alone, or turn TAA off), `--world FILE` (load if present, F5 saves there; default `saves\world.nova` next to the
 executable), `--save-on-exit`, `--camera X Y Z YAW PITCH` (start camera; meters, degrees), `--blast X Y Z R` (explode at a point, meters, once the world has loaded; may be given several times), `--pour X Y Z R` (pour water at a point for 3 s), `--shoot-debris N` (3 s after the scripted explosions, N shots at the debris in view, every third with the laser), `--stress N` (N explosions on the demo structures, or all over the Parliament in that scene, 4 per second), `--stress-radius M` (their largest radius in meters, 0.1-3, default 0.6; with `--exit-after-load` the run ends with a frame profile: CPU time per system and GPU time per render pass, average / p50 / p99 / max),

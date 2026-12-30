@@ -23,8 +23,10 @@
 #include "Voxel/VoxelWorld.h"
 #include "Runtime/Chat.h"
 #include "Runtime/MainMenu.h"
+#include "Runtime/PauseMenu.h"
 #include "Runtime/PlayScript.h"
 #include "Runtime/Player.h"
+#include "Runtime/Settings.h"
 #include "Runtime/WorldEditor.h"
 #include "Runtime/WorldObjects.h"
 #include "Runtime/WorldSystem.h"
@@ -114,7 +116,7 @@ struct ApplicationDesc {
 // Loop per frame: pump OS events -> update (camera) -> world (generate/mesh under a time
 // budget) -> render -> present.
 // Controls: hold right mouse button to look, WASD to move, Q/E down/up, Shift to boost,
-// mouse wheel to change speed, V to toggle vsync, Esc to quit.
+// mouse wheel to change speed, V to toggle vsync, Esc for the menu.
 class Application {
 public:
     explicit Application(ApplicationDesc desc);
@@ -188,6 +190,23 @@ private:
     [[nodiscard]] std::optional<Target> FindTarget(const voxel::VoxelSpacePoint& origin,
                                                    const voxel::VoxelSpacePoint& direction) const;
     void UpdateSystems(f64 deltaSeconds); // physics, water, world, editor (profiled)
+    PlayScript::Frame RunPlayScript(f64 deltaSeconds); // the next frame of --play; empty without one, or while the world loads
+
+    // ---- The game's menu and the player's settings (ApplicationMenu.cpp)
+    void LoadSettings();  // the file, unless the command line asks for something else
+    void SaveSettings();
+    void ApplySettings(); // everything but the window
+    void ApplyWindow();
+    void ToggleFullscreen(); // F11, Alt+Enter
+    [[nodiscard]] bool AltHeld() const { return m_input.IsKeyDown(Key::LeftAlt) || m_input.IsKeyDown(Key::RightAlt); }
+    void OpenPauseMenu();
+    void UpdatePauseMenu(f64 deltaSeconds);
+    [[nodiscard]] PauseMenu::Choices MenuChoices() const;
+    [[nodiscard]] bool Online() const;
+    // The game stands still: the menu is open and nobody else plays along.
+    [[nodiscard]] bool Paused() const { return m_pauseMenu.IsOpen() && !Online(); }
+    void LimitFrameRate(); // waits until the next frame may begin
+    [[nodiscard]] f32 MouseTurn() const { return 0.0025f * static_cast<f32>(m_settings.mouseSensitivity) / 100.0f; } // radians per pixel
     void LogFrameProfile() const;
     void DropRaftWhenTankIsFull();
     void UpdateEditor(f64 deltaSeconds);
@@ -280,6 +299,13 @@ private:
     voxel::ModelTools m_modelTools;
     std::optional<voxel::ModelBox> m_modelOutline;
     bool m_breakModel = false;
+
+    Settings m_settings;
+    Settings m_savedSettings; // as they are in the file
+    PauseMenu m_pauseMenu;
+    Stopwatch m_limitClock;
+    f64 m_nextFrameAt = 0.0; // see LimitFrameRate
+    Extent2D m_windowSize;   // before full screen, to come back to
 
     Input m_input;
     Camera m_camera;

@@ -484,9 +484,38 @@ Nothing about a crash is set anywhere; it follows from mass, speed and the stren
 - Whoever keeps a copy of the material list must hear of new ones (`Application::MaterialsChanged`): objects bring
   their own materials while the game runs.
 
+## 4j. Game menu, settings, DLSS and HDR
+
+- `Settings` (Runtime) is what the player sets, one list of names and ranges for reading and writing `settings.ini`.
+  Scripted runs neither read nor write it. `PauseMenu` (Runtime) is only the logic: pages of rows, their layout in
+  menu pixels, keyboard and mouse; it changes a `Settings` and says what else is to be done. `Editor::DrawMenu`
+  paints its `MenuPanel` with ImGui's draw list. `ApplicationMenu.cpp` ties them to the window and the renderer.
+- The menu pauses the game: only streaming goes on, and the clock of water and clouds stands. Playing together it does not.
+- **Sizes**: the scene is drawn at `renderSize`, TAA or DLSS turns it into `resolvedSize`, tone mapping fits that into the
+  window (Catmull-Rom if they differ). Without DLSS and at 100 % all three are the same and nothing is scaled.
+- **DLSS** (`Dlss`, the only file that knows the NGX SDK) takes the place of TAA: jittered HDR color, depth and motion
+  vectors in, the full-size HDR picture out, before bloom and tone mapping. More jitter phases the smaller the scene.
+  `CreateFeature` is recorded into the first command list after a change. If DLSS fails, the frame is shown as it is and the
+  next ones use TAA; the menu shows the reason.
+- **Motion vectors** (only with DLSS): `PSVelocity` from depth and the camera for the still world; over it
+  `VoxelMotion.hlsl` draws every object whose pose changed since the last frame, and the rubble (between its two poses),
+  against the prepass depth. In pixels of the scene, from now to the last frame, without jitter.
+- **Layers**: for HDR and frame generation the user interface is drawn into a target of its own and laid over the
+  picture at the end. Otherwise it goes straight into the back buffer as before, at no cost.
+- **Frame generation** (DLSS 3): the finished picture, the one without UI, depth and motion go in, 1-3 pictures between the
+  last frame and this one come out. `FramePresenter` shows them: a thread of its own waits for the GPU, copies each to a back
+  buffer and presents, spread over the smoothed time a frame takes (with V-Sync the screen sets the pace). It has a
+  high-priority queue of its own, which the swap chain presents through meanwhile (`ResizeBuffers1`): on the render queue the
+  copies would wait behind the next frame. At most two frames
+  are on their way, then the render thread waits. Nothing is generated in the menu, after a jump of the camera or after
+  a change of the targets.
+- **HDR**: `R10G10B10A2` with the HDR10 color space. Up to white paper the picture is the one of an SDR screen (same ACES
+  curve); what is brighter goes on up to the peak the screen reports instead of being cut off. Shaders for both kinds of
+  screen are created at the start, so switching compiles nothing.
+
 ## 5. GPU synchronization model
 
-- One direct queue with one fence (`dx12::CommandQueue`). Fence values increase
+- One direct queue with one fence (`dx12::CommandQueue`), and the presenter's while frames are generated. Fence values increase
   monotonically; `Signal()` returns the value that marks "everything submitted so far".
 - `Renderer::kFramesInFlight = 2`. Each in-flight frame owns a command allocator and the
   fence value of its last submission. Before reusing a frame slot, the CPU waits for that
@@ -494,7 +523,9 @@ Nothing about a crash is set anywhere; it follows from mass, speed and the stren
 - The swap chain (3 buffers, flip-discard) uses a **frame-latency waitable object**
   (`SetMaximumFrameLatency(2)`), waited on at the top of each frame, which bounds CPU run-ahead
   and keeps input latency low.
-- Resize flushes the queue, resizes buffers, recreates the depth buffer.
+- Resize flushes the queue, resizes buffers, recreates the depth buffer and the render targets. So does a change
+  of the display options that needs other targets (`Renderer::SetDisplayOptions`: DLSS, render scale, HDR).
+- With frame generation `FramePresenter` presents instead: see 4j.
 - Tearing (`DXGI_PRESENT_ALLOW_TEARING`) is used when vsync is off and supported.
 - `Present` returning `DEVICE_REMOVED/RESET` logs `GetDeviceRemovedReason` and terminates
   (device recovery is a known limitation).
@@ -564,8 +595,8 @@ dependencies use fence waits, never CPU round trips.
 - **TAA**: the history is reprojected with the camera motion (static world; positions from depth,
   previous unjittered view-projection, camera delta), clamped to the current 3x3 neighbourhood in
   YCoCg, and blended 10 % current / 90 % history with inverse-luminance weights; two history
-  targets ping-pong. History is reset on resize. Moving debris has no motion vectors yet, so it
-  can trail slightly (the clamp limits it).
+  targets ping-pong. History is reset on resize. TAA does not use the motion vectors that DLSS gets (4j), so
+  moving debris can trail slightly (the clamp limits it).
 - **Bloom**: 13-tap downsampling from the TAA result through five `R11G11B10_FLOAT` levels
   (1/2 .. 1/32) with a soft threshold at HDR brightness 1.5 on the first, then 3x3-tent
   upsampling added back level by level; the tone mapper adds 6 % of it. In the demo view mostly the
@@ -755,7 +786,9 @@ needs a nightly toolchain and is not set up.
 
 - **Main thread**: input, camera, `VoxelWorld` (the only thread that reads or writes it, except inside
   `EditChunks`, see below),
-  job dispatch and result collection, all D3D12 command recording and submission.
+  job dispatch and result collection, all D3D12 command recording and submission (but the presenter's copies).
+- **Presenter** (`FramePresenter`): exists only while DLSS generates frames; copies finished pictures to the back buffers and
+  presents them on time.
 - **`JobSystem`** (`Engine/Jobs`): `hardware threads − 1` workers (override with
   `--workers N`), named "NOVA Worker N" for debuggers and profilers. Two priority queues
   (High: meshing; Normal: generation). Jobs may depend on other jobs; a job becomes runnable
@@ -843,4 +876,6 @@ needs a nightly toolchain and is not set up.
 | 56 | Chunks are shared and copied on write | Copying the region for a structural check took up to 75 ms on the main thread in big destruction |
 | 57 | Two lines of structural checks, quick and full | What is cut loose is found in 10 ms, but waited for the load analysis (200-450 ms), one check after another: in a long destruction things fell in steps of about a second |
 | 58 | Collision shapes with a fixed maximum of boxes | PhysX's work grows with the pairs of boxes; with exact shapes a large collapse ran at 18-35 % of real time |
+| 59 | DLSS through NGX itself, not through NVIDIA Streamline | Streamline takes over DXGI and the device for every player, also those without an RTX card, and brings a dozen DLLs; what we need of it is the pacing of the frames, about 200 lines |
+| 60 | DLSS is fetched at configure time and optional at run time | Its license forbids passing the SDK on by itself; the game must build and run without it |
 | 48 | (superseded by 33) Incremental whole-body pressure pass | Kept for the record: it belonged to the cell automaton |

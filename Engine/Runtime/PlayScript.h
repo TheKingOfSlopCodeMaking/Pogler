@@ -25,14 +25,20 @@ struct PlayerInput {
 // Plays the game by itself, for checks (--play): steps separated by commas, each a list of keys
 // joined with + and a duration in seconds, or a command.
 //   "W 2, W+Shift 1.5, look 90 -10, LMB 0.5, E, wait 1, Space+W 0.4, 2, shot"
-// `look` turns the camera by degrees; `shot` takes a picture; `say <text>` sends a line to the chat, where
+// `Esc`, `Up`, `Down`, `Left`, `Right` and `Enter` work the game's menu. `look` turns the camera by degrees; `shot` takes a picture; `say <text>` sends a line to the chat, where
 // it can be a command ("say -put highway/lamp 5 2.5 8"); `T` opens the chat, or closes it.
 class PlayScript {
 public:
     static Result<PlayScript> Parse(std::string_view text);
 
+    // Keys for the game's menu, pressed in this frame.
+    struct MenuKeys {
+        bool escape = false, enter = false;
+        bool up = false, down = false, left = false, right = false;
+    };
     struct Frame {
         PlayerInput input;
+        MenuKeys menu;
         bool shot = false;
         bool chat = false;
         std::string say;
@@ -43,6 +49,7 @@ public:
 private:
     struct Step {
         PlayerInput input;
+        MenuKeys menu;
         f64 seconds = 0.0;
         bool shot = false;
         bool chat = false;

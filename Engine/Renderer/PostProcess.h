@@ -45,6 +45,21 @@ struct PostFrameData {
     f32 timeSeconds = 0.0f;
 };
 
+// The last step from the scene to the screen.
+struct TonemapParameters {
+    f32 exposure = 1.0f;
+    f32 bloomIntensity = 0.0f;
+    u32 debugView = 0; // 0 = normal, 1 = show the SSAO, 2 = show the bloom
+    // Size of the scene if it is not that of the target: it is scaled then. 0 = the same.
+    u32 sceneWidth = 0;
+    u32 sceneHeight = 0;
+    // HDR10 target: how bright white paper and the brightest spot are. Without it an sRGB target.
+    bool hdr = false;
+    f32 paperWhiteNits = 200.0f;
+    f32 peakNits = 1000.0f;
+    bool raw = false; // the sRGB target is bound without its encoding view: the shader encodes
+};
+
 // Full-screen passes around the HDR scene (see Post.hlsl): sky, SSAO + blur, TAA resolve, bloom
 // down/upsampling and tone mapping. The caller owns the render targets, their resource states and
 // the bound render targets/viewports; this class only records the draws. The shader-visible
@@ -53,7 +68,10 @@ class PostProcess {
 public:
     struct Formats {
         DXGI_FORMAT hdr;
-        DXGI_FORMAT backBuffer;
+        DXGI_FORMAT backBuffer;    // a view that encodes to sRGB
+        DXGI_FORMAT backBufferRaw; // the same buffer without
+        DXGI_FORMAT backBufferHdr; // HDR10
+        DXGI_FORMAT velocity;
         DXGI_FORMAT ao;
         DXGI_FORMAT bloom;
         DXGI_FORMAT depth; // bound read-only while the sky is drawn
@@ -76,9 +94,13 @@ public:
     // Adds the blurred source (smaller level) onto the bound target.
     void BloomUpsample(ID3D12GraphicsCommandList* cmd, D3D12_GPU_DESCRIPTOR_HANDLE source, u32 sourceWidth,
                        u32 sourceHeight, f32 radius) const;
-    // debugView: 0 = normal, 1 = show the SSAO, 2 = show the bloom.
+    // How far everything that stands still moved on the screen since the last frame, in pixels, from now to then.
+    void Velocity(ID3D12GraphicsCommandList* cmd, D3D12_GPU_DESCRIPTOR_HANDLE depth) const;
     void Tonemap(ID3D12GraphicsCommandList* cmd, D3D12_GPU_DESCRIPTOR_HANDLE scene, D3D12_GPU_DESCRIPTOR_HANDLE bloom,
-                 D3D12_GPU_DESCRIPTOR_HANDLE ssao, f32 exposure, f32 bloomIntensity, u32 debugView) const;
+                 D3D12_GPU_DESCRIPTOR_HANDLE ssao, const TonemapParameters& parameters) const;
+    // Lays a picture with sRGB-encoded colors, premultiplied with alpha (the user interface), over the bound
+    // target. HDR: white becomes `paperWhiteNits`. `opaque`: its alpha means nothing, it covers everything.
+    void Composite(ID3D12GraphicsCommandList* cmd, D3D12_GPU_DESCRIPTOR_HANDLE picture, bool hdr, f32 paperWhiteNits, bool opaque) const;
 
 private:
     struct PassConstants {
@@ -100,7 +122,12 @@ private:
     dx12::ComPtr<ID3D12PipelineState> m_taa;
     dx12::ComPtr<ID3D12PipelineState> m_bloomDown;
     dx12::ComPtr<ID3D12PipelineState> m_bloomUp;
+    dx12::ComPtr<ID3D12PipelineState> m_velocity;
     dx12::ComPtr<ID3D12PipelineState> m_tonemap;
+    dx12::ComPtr<ID3D12PipelineState> m_tonemapRaw;
+    dx12::ComPtr<ID3D12PipelineState> m_tonemapHdr;
+    dx12::ComPtr<ID3D12PipelineState> m_composite;
+    dx12::ComPtr<ID3D12PipelineState> m_compositeHdr;
     D3D12_GPU_VIRTUAL_ADDRESS m_frameData = 0;
 };
 

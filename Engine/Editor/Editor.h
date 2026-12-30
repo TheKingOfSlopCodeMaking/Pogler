@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -15,6 +16,7 @@
 #include "Core/Types.h"
 #include "Editor/BuildPanel.h"
 #include "Editor/ChatPanel.h"
+#include "Editor/MenuPanel.h"
 #include "Renderer/Renderer.h"
 #include "Voxel/ModelTools.h"
 
@@ -162,6 +164,8 @@ struct EditorFrame {
     BuildPanel* build = nullptr; // only while the in-game editor is open
     std::vector<WorldLine> lines;
     std::vector<WorldMark> marks;
+    const MenuPanel* menu = nullptr; // the game's menu (Esc): over everything else
+    std::string fps;                 // in the corner; empty = not shown
 };
 
 // The in-engine editor (Dear ImGui, docking): dockable panels over the running game. F1 shows or
@@ -208,6 +212,8 @@ private:
     void DrawWorldMarks(const EditorFrame& frame);
     void DrawChat(ChatPanel& chat);
     void DrawBuild(BuildPanel& panel);
+    void DrawMenu(const MenuPanel& menu); // MenuPainter.cpp
+    void DrawFps(std::string_view text) const;
 
     Renderer* m_renderer = nullptr;
     std::string m_iniPath;
@@ -215,6 +221,7 @@ private:
     bool m_gamePanels = false; // the chat or the in-game editor takes the pointer
     bool m_frameStarted = false;
     ImFont* m_font = nullptr; // for people, with all letters
+    ImFont* m_pixelFont = nullptr; // for the game's menu: sharp at every multiple of its 13 pixels
     std::array<char, 256> m_chatText{};
     i32 m_chatHistory = 0;
     size_t m_chatLines = 0;
